@@ -301,7 +301,11 @@ export function StepAnalyze() {
             debouncedSave();
           }
         },
-        { signal: controller.signal, demoMode: settings.demoMode },
+        {
+          signal: controller.signal,
+          demoMode: settings.demoMode,
+          reasoningEffort: settings.modelReasoningEffort,
+        },
       );
 
       const finalMatches = expand(result.matches);

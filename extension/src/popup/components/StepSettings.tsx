@@ -64,9 +64,18 @@ export function StepSettings() {
       const r = await fetchModels(settings.proxyUrl, settings.demoMode);
       setModels(r.models);
       setProxyOk(true);
-      if (!settings.model) {
-        setSettings({ ...settings, model: r.default });
-      }
+      const selected = r.models.find((model) => model.id === settings.model);
+      const nextModel = selected ? settings.model : r.default;
+      const nextModelInfo = r.models.find((model) => model.id === nextModel);
+      const effortOptions = nextModelInfo?.reasoningEfforts ?? [];
+      const nextEffort = effortOptions.includes(settings.modelReasoningEffort ?? "")
+        ? settings.modelReasoningEffort
+        : nextModelInfo?.defaultReasoningEffort ?? effortOptions[0];
+      setSettings({
+        ...settings,
+        model: nextModel,
+        modelReasoningEffort: nextEffort,
+      });
     } catch (err) {
       console.error(err);
       setProxyOk(false);
@@ -313,6 +322,8 @@ export function StepSettings() {
     }
   };
 
+  const selectedModelInfo = models.find((model) => model.id === settings.model);
+
   return (
     <div className="section">
       <h2>Bağlantı Ayarları</h2>
@@ -345,7 +356,15 @@ export function StepSettings() {
       <label style={{ marginTop: 10 }}>Model</label>
       <select
         value={settings.model}
-        onChange={(e) => setSettings({ ...settings, model: e.target.value })}
+        onChange={(e) => {
+          const model = models.find((candidate) => candidate.id === e.target.value);
+          setSettings({
+            ...settings,
+            model: e.target.value,
+            modelReasoningEffort:
+              model?.defaultReasoningEffort ?? model?.reasoningEfforts?.[0],
+          });
+        }}
       >
         {models.length === 0 && <option value={settings.model}>(yüklenmedi)</option>}
         {models.map((m) => (
@@ -354,6 +373,25 @@ export function StepSettings() {
           </option>
         ))}
       </select>
+
+      {selectedModelInfo?.reasoningEfforts && selectedModelInfo.reasoningEfforts.length > 0 && (
+        <>
+          <label style={{ marginTop: 10 }}>Düşünme seviyesi</label>
+          <select
+            value={settings.modelReasoningEffort ?? selectedModelInfo.defaultReasoningEffort ?? selectedModelInfo.reasoningEfforts[0]}
+            onChange={(e) =>
+              setSettings({ ...settings, modelReasoningEffort: e.target.value })
+            }
+          >
+            {selectedModelInfo.reasoningEfforts.map((effort) => (
+              <option key={effort} value={effort}>{effort}</option>
+            ))}
+          </select>
+          <p className="muted" style={{ fontSize: 11, marginTop: 4 }}>
+            Seçilen modelin desteklediği seviyeler gösterilir. Daha yüksek seviye daha uzun sürebilir.
+          </p>
+        </>
+      )}
 
       <label style={{ marginTop: 10 }}>Session ID</label>
       <div className="row">

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useDeferredValue, useEffect, useMemo, useState } from "react";
 import { useOutletContext } from "react-router-dom";
 import {
   AlertTriangle,
@@ -123,6 +123,7 @@ export function StepReview() {
 
   // Filtre toolbar'ı
   const [search, setSearch] = useState("");
+  const deferredSearch = useDeferredValue(search);
 
   // Tablo hücrelerinde msgContent kolonu göster/gizle (popup-scoped).
   const [showMsgContent, setShowMsgContent] = useState(true);
@@ -193,12 +194,10 @@ export function StepReview() {
   // Owns its own cancel handle — no sharing with stage 2. Cleanups
   // cancel the in-flight RAF chain for this effect only.
   //
-  // CRITICAL: `chargedSet` is INTENTIONALLY not a dep. Charging txIds
-  // updates `session.chargedIds` → new Set ref → if we listed it here
-  // the effect would re-run, the skeleton would flash, and the table
-  // would re-mount on every successful charge. We filter charged txIds
-  // at the `visibleRows` layer instead (see below), so this stage stays
-  // stable across charges.
+  // CRITICAL: `chargedSet` and `ignoredSet` are INTENTIONALLY not deps.
+  // Charging or removing txIds updates session state; if either Set were
+  // listed here, the effect would re-run, the skeleton would flash, and
+  // the table would re-mount. Both filters run at `visibleRows` instead.
   useEffect(() => {
     let cancelled = false;
     let innerRafId = 0;
@@ -214,15 +213,14 @@ export function StepReview() {
       };
     }
 
-    // Pass a STABLE EMPTY set to buildKeywordRows — charged filtering
-    // happens downstream at visibleRows level. See comment above.
+    // Pass a STABLE EMPTY set to buildKeywordRows — charged and ignored
+    // filtering happen downstream at visibleRows level. See comment above.
     const emptyCharged: ReadonlySet<number> = EMPTY_CHARGED;
 
     // Light path: synchronous. No skeleton flash, no RAF cost.
     if (!isHeavy) {
       const r = buildKeywordRows(matches, emptyCharged, {
         firmOverrides: session.firmOverrides,
-        ignoredIds: ignoredSet,
       });
       if (cancelled) return () => {
         cancelled = true;
@@ -248,7 +246,6 @@ export function StepReview() {
         if (cancelled) return;
         const r = buildKeywordRows(matches, emptyCharged, {
           firmOverrides: session.firmOverrides,
-          ignoredIds: ignoredSet,
         });
         if (cancelled) return;
         setRows(r);
@@ -261,7 +258,7 @@ export function StepReview() {
       cancelAnimationFrame(outerRafId);
       cancelAnimationFrame(innerRafId);
     };
-  }, [matches, session.firmOverrides, ignoredSet, matchesLen, isHeavy]);
+  }, [matches, session.firmOverrides, matchesLen, isHeavy]);
 
   const customersById = useMemo(() => {
     const m = new Map<string, Customer>();
@@ -271,7 +268,7 @@ export function StepReview() {
 
   /**
    * visibleRows is a pure derivation from `rows` + filter + search +
-   * chargedSet. It runs synchronously and is cheap (≤O(N) filter pass
+   * chargedSet + ignoredSet. It runs synchronously and is cheap (≤O(N) filter pass
    * on already-grouped KeywordRow objects), so it stays a `useMemo`.
    *
    * Charged-txId filtering happens HERE, not in `buildKeywordRows`.
@@ -301,6 +298,21 @@ export function StepReview() {
         .filter((row) => row.matches.length > 0);
     }
 
+    // Ignoring a txId is a small session update. Filter it here so the
+    // heavy row-building stage does not show its skeleton again.
+    if (ignoredSet.size > 0) {
+      r = r
+        .map((row) => {
+          const remaining = row.matches.filter(
+            (m) => !ignoredSet.has(m.transactionId),
+          );
+          return remaining.length === row.matches.length
+            ? row
+            : { ...row, matches: remaining };
+        })
+        .filter((row) => row.matches.length > 0);
+    }
+
     if (filter === "codec") {
       r = r.filter((x) => x.group === "__codec_fallback__");
     } else if (filter !== "all") {
@@ -309,7 +321,7 @@ export function StepReview() {
       );
     }
 
-    const q = search.trim().toLowerCase();
+    const q = deferredSearch.trim().toLowerCase();
     if (q) {
       r = r.filter((x) => {
         if (x.label.toLowerCase().includes(q)) return true;
@@ -322,7 +334,7 @@ export function StepReview() {
       });
     }
     return r;
-  }, [rows, filter, search, phase, chargedSet]);
+  }, [rows, filter, deferredSearch, phase, chargedSet, ignoredSet]);
 
   // --- Stage 2: groupByFirm as a useMemo ----------------------------------
   // Synchronous. ~50ms for 700 rows is fast enough to take as a single
@@ -893,6 +905,11 @@ export function StepReview() {
             onChange={(e) => setSearch(e.target.value)}
             spellCheck={false}
           />
+          {search !== deferredSearch && (
+            <span className="muted" aria-live="polite">
+              Aranıyor…
+            </span>
+          )}
           {search && (
             <button onClick={() => setSearch("")} className="ghost" title="Temizle">
               <X size={10} />

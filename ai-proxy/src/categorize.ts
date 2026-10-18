@@ -217,6 +217,7 @@ export async function categorize(
         req.overrides ?? [],
         adaptive,
         progress.maxRetriesOverride ?? MAX_RETRIES,
+        req.reasoningEffort,
       );
       adaptive.recordSuccess();
       // Slot 0 of allMatches starts at offset 0; the worker pool starts
@@ -300,6 +301,7 @@ export async function categorize(
           req.overrides ?? [],
           adaptive,
           progress.maxRetriesOverride ?? MAX_RETRIES,
+          req.reasoningEffort,
         );
         adaptive.recordSuccess();
       } catch (err) {
@@ -423,6 +425,7 @@ async function runOneBatch(
   overrides: KeywordOverride[] = [],
   adaptive?: AdaptiveTimeout,
   maxRetries: number = MAX_RETRIES,
+  reasoningEffort?: string,
 ): Promise<ItemMatch[]> {
   const callStartedAt = Date.now();
   let lastErr: unknown;
@@ -473,6 +476,9 @@ async function runOneBatch(
             system: buildSystemPrompt(),
             tools: [ITEM_ANNOTATIONS_TOOL],
             tool_choice: { type: "tool", name: "item_annotations" },
+            ...(model === "MiniMax-M3.1-Flash-Preview" && reasoningEffort
+              ? { output_config: { effort: reasoningEffort } }
+              : {}),
             messages: [
               {
                 role: "user",
@@ -508,6 +514,8 @@ async function runOneBatch(
               depth + 1,
               overrides,
               adaptive,
+              maxRetries,
+              reasoningEffort,
             );
             const right = await runOneBatch(
               client,
@@ -518,6 +526,8 @@ async function runOneBatch(
               depth + 1,
               overrides,
               adaptive,
+              maxRetries,
+              reasoningEffort,
             );
             return [...left, ...right];
           }
@@ -573,7 +583,7 @@ async function runOneBatch(
           try {
             const repaired = await runOneBatch(
               client, model, repairItems, customers,
-              signal, depth + 1, overrides, adaptive, 1,
+              signal, depth + 1, overrides, adaptive, 1, reasoningEffort,
             );
             for (const m of repaired) {
               if (!covered.has(m.transactionId)) {

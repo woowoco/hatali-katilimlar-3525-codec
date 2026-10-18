@@ -71,7 +71,12 @@ export async function categorize(
   customers: Customer[],
   overrides: KeywordOverride[] = [],
   onProgress?: (info: CategorizeProgressInfo) => void,
-  opts: { stallTimeoutMs?: number; signal?: AbortSignal; demoMode?: boolean } = {},
+  opts: {
+    stallTimeoutMs?: number;
+    signal?: AbortSignal;
+    demoMode?: boolean;
+    reasoningEffort?: string;
+  } = {},
 ): Promise<CategorizeResponse> {
   // Demo mode short-circuits the SSE stream — emits one batch-done then
   // a done event so the live progress UI still ticks. No network round-trip.
@@ -123,7 +128,7 @@ export async function categorize(
     res = await fetch(`${proxyUrl}/categorize`, {
       method: "POST",
       headers: { "content-type": "application/json", accept: "text/event-stream" },
-      body: JSON.stringify({ items, customers, model, overrides }),
+      body: JSON.stringify({ items, customers, model, overrides, reasoningEffort: opts.reasoningEffort }),
       signal: opts.signal,
     });
   } catch (err) {

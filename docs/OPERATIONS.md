@@ -8,7 +8,7 @@ to verify nothing has been broken.
 ```bash
 # Clone or pull, then:
 npm install                              # install both workspaces
-cp ai-proxy/.env.example ai-proxy/.env  # then edit ANTHROPIC_API_KEY
+cp ai-proxy/.env.example ai-proxy/.env  # configure the providers you plan to use
 ```
 
 The `.env.example` ships with these keys:
@@ -18,8 +18,37 @@ The `.env.example` ships with these keys:
 | `ANTHROPIC_API_KEY`         | MiniMax Anthropic API key                            |
 | `ANTHROPIC_BASE_URL`        | Defaults to `https://api.minimax.io/anthropic`       |
 | `PROXY_DEFAULT_MODEL`       | Defaults to `MiniMax-M3`                             |
+| `AI_PROVIDER`               | `minimax` (default) or `codex`; chooses the initial model picker default |
+| `CODEX_MODEL`               | Optional Codex model slug for the initial default selection |
 | `PROXY_ALLOWED_ORIGINS`     | CORS origin allowlist (e.g. `chrome-extension://*`)  |
 | `PORT`                      | Proxy port, defaults to `8787`                       |
+
+### Use the ChatGPT plan through Codex CLI
+
+1. Install the Codex CLI with `npm install -g @openai/codex` or use the
+   version installed with this project.
+2. Run `codex login` and choose **Sign in with ChatGPT**. The account must
+   have Codex access.
+3. In `ai-proxy/.env`, set `AI_PROVIDER=codex` to make a ChatGPT plan model
+   the initial selection. The settings model picker lists the installed
+   Codex CLI catalog and the existing MiniMax models together. Set
+   `CODEX_MODEL` to a catalog slug to choose a different initial Codex model.
+   MiniMax models remain available and require `ANTHROPIC_API_KEY` when used.
+4. Restart the proxy and use **Ayarlar → Modelleri çek** in the extension.
+
+The proxy runs the local Codex CLI in ephemeral, read-only mode for each
+batch. It does not copy ChatGPT credentials into the extension or persist
+categorization threads. Codex CLI availability, ChatGPT plan limits, and
+model access are controlled by the signed-in account. The proxy runs two
+batches at a time; each batch uses its own CLI process and disposable
+working directory. A large run can take longer and consume more of the
+plan's included usage than MiniMax.
+
+The model picker shows the verified context window for every listed model.
+For Codex models, the reasoning selector follows the installed CLI catalog's
+per-model supported levels and default; the selected level is passed to each
+`codex exec` batch. MiniMax M3.1 Flash Preview also exposes its documented
+thinking-effort levels. Other MiniMax models do not expose an effort control.
 
 ## Running everything locally
 

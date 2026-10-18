@@ -71,6 +71,8 @@ export interface CategorizeRequest {
   customers: Customer[];
   /** Override the proxy default model. Optional. */
   model?: string;
+  /** Model-specific reasoning effort selected in Settings. Optional. */
+  reasoningEffort?: string;
   /** Operator-maintained keyword → firm rules. Optional. */
   overrides?: KeywordOverride[];
 }

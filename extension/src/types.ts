@@ -70,6 +70,9 @@ export interface ModelInfo {
   id: string;
   label: string;
   recommended?: boolean;
+  contextWindowTokens?: number;
+  reasoningEfforts?: string[];
+  defaultReasoningEffort?: string;
 }
 
 // --- Keyword override list --------------------------------------------------
@@ -141,6 +144,7 @@ export interface Settings {
   sessionId: string;
   proxyUrl: string;
   model: string;
+  modelReasoningEffort?: string;
   throttleMs: number;
   /**
    * When true, admin-panel-api calls and /categorize calls are short-

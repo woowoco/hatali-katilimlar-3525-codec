@@ -50,8 +50,8 @@ Two-package monorepo under `E:\P\hatali-katilimlar-assistant`:
    POST /categorize  { items, customers, model }  →  CategorizeResponse
         │                                                  ▲
         │                                                  │
-        │ ③ ai-proxy → MiniMax                            │
-        │  POST /v1/messages  (200/batch, retry) ──────────┘
+        │ ③ ai-proxy → MiniMax or Codex CLI               │
+        │  POST /v1/messages or local `codex exec`         ┘
         │
         │ ④ review phase — UI aggregates matches into KeywordRow[]
         │
@@ -63,7 +63,8 @@ Two-package monorepo under `E:\P\hatali-katilimlar-assistant`:
 ```
 
 The AI proxy never sends a Charged request and never holds the user's
-session id. The extension never holds the Anthropic API key.
+session id. The extension never holds provider credentials. MiniMax uses
+the proxy's API key; Codex uses the locally signed-in Codex CLI account.
 
 ## Key contracts
 

@@ -19,9 +19,10 @@ Read that file before touching anything that calls the AI, that calls
 
 ```
 ai-proxy/                  Node.js + Express (TypeScript). :8787.
-                           Holds ANTHROPIC_API_KEY.
+                           Uses MiniMax API key or signed-in Codex CLI.
   src/server.ts            Express app + /health /models /categorize
-  src/categorize.ts        Batch LLM caller; retry on 429/5xx
+  src/categorize.ts        MiniMax batch LLM caller; retry on 429/5xx
+  src/categorize-codex.ts  Ephemeral, read-only Codex CLI caller
   src/prompts.ts           System prompt + tool schema + validator (read-only)
   src/mock-server.ts       In-process simulator of admin-panel-api
                            (createApp, startOnRandomPort for tests)

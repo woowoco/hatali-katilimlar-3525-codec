@@ -7,42 +7,63 @@ import express, {
   type NextFunction,
 } from "express";
 import { categorize } from "./categorize.js";
+import { categorizeWithCodex, getCodexModels } from "./categorize-codex.js";
 import type {
   CategorizeRequest,
   ItemMatch,
 } from "./types.js";
 
 const PORT = Number(process.env.PORT ?? 8787);
-
-// Models advertised to the extension. Anything reachable on the
-// Anthropic-compatible endpoint is allowed; we just narrow the picker.
-// Order = default recommendation order: newest flash-preview tier first
-// (so the operator sees it without scrolling), then the production
-// default (M3, recommended), then highspeed variants, then older tiers.
-const ADVERTISED_MODELS = [
-  { id: "MiniMax-M3.1-Flash-Preview", label: "MiniMax-M3.1-Flash-Preview (newest flash preview)" },
-  { id: "MiniMax-M3", label: "MiniMax-M3 (default · 1M ctx)", recommended: true },
-  { id: "MiniMax-M2.7-highspeed", label: "MiniMax-M2.7-highspeed (faster)" },
-  { id: "MiniMax-M2.7", label: "MiniMax-M2.7" },
-  { id: "MiniMax-M2.5-highspeed", label: "MiniMax-M2.5-highspeed" },
-  { id: "MiniMax-M2.5", label: "MiniMax-M2.5" },
-  { id: "MiniMax-M2.1-highspeed", label: "MiniMax-M2.1-highspeed" },
-  { id: "MiniMax-M2.1", label: "MiniMax-M2.1" },
-  { id: "MiniMax-M2", label: "MiniMax-M2" },
-];
-
-function requireEnv(name: string): string {
-  const v = process.env[name];
-  if (!v) {
-    console.error(`[fatal] missing required env var: ${name}`);
-    process.exit(1);
-  }
-  return v;
+const DEFAULT_PROVIDER = process.env.AI_PROVIDER ?? "minimax";
+if (DEFAULT_PROVIDER !== "minimax" && DEFAULT_PROVIDER !== "codex") {
+  throw new Error(`unsupported AI_PROVIDER: ${DEFAULT_PROVIDER}`);
 }
 
-requireEnv("ANTHROPIC_API_KEY");
+function formatContextWindow(tokens: number): string {
+  return tokens >= 1_000_000
+    ? `${(tokens / 1_000_000).toLocaleString("en-US", { maximumFractionDigits: 2 })}M bağlam`
+    : `${(tokens / 1_000).toLocaleString("en-US", { maximumFractionDigits: 1 })}K bağlam`;
+}
 
-const client = new Anthropic(); // picks up ANTHROPIC_API_KEY + ANTHROPIC_BASE_URL
+// Verified against the current provider model references. Keep unknown future
+// catalog entries unlabelled until their context size is confirmed.
+const OPENAI_CONTEXT_WINDOWS: Record<string, number> = {
+  "gpt-6.1-sol": 1_050_000,
+  "gpt-6-astra": 1_050_000,
+  "gpt-6-sol": 1_050_000,
+  "gpt-6-luna": 1_050_000,
+  "gpt-5.6-sol": 1_050_000,
+  "gpt-5.6-terra": 1_050_000,
+  "gpt-5.6-luna": 1_050_000,
+};
+
+// Keep the MiniMax picker scoped to the models supported by this proxy.
+const MINIMAX_MODELS = [
+  {
+    id: "MiniMax-M3.1-Flash-Preview",
+    label: `MiniMax · M3.1 Flash Preview · ${formatContextWindow(1_000_000)}`,
+    contextWindowTokens: 1_000_000,
+    reasoningEfforts: ["low", "medium", "high", "xhigh", "max"],
+    defaultReasoningEffort: "max",
+  },
+  { id: "MiniMax-M3", label: `MiniMax · M3 · ${formatContextWindow(1_000_000)}`, contextWindowTokens: 1_000_000, recommended: true },
+  { id: "MiniMax-M2.7-highspeed", label: `MiniMax · M2.7 Highspeed · ${formatContextWindow(204_800)}`, contextWindowTokens: 204_800 },
+  { id: "MiniMax-M2.7", label: `MiniMax · M2.7 · ${formatContextWindow(204_800)}`, contextWindowTokens: 204_800 },
+  { id: "MiniMax-M2.5-highspeed", label: `MiniMax · M2.5 Highspeed · ${formatContextWindow(204_800)}`, contextWindowTokens: 204_800 },
+  { id: "MiniMax-M2.5", label: `MiniMax · M2.5 · ${formatContextWindow(204_800)}`, contextWindowTokens: 204_800 },
+  { id: "MiniMax-M2.1-highspeed", label: `MiniMax · M2.1 Highspeed · ${formatContextWindow(204_800)}`, contextWindowTokens: 204_800 },
+  { id: "MiniMax-M2.1", label: `MiniMax · M2.1 · ${formatContextWindow(204_800)}`, contextWindowTokens: 204_800 },
+  { id: "MiniMax-M2", label: `MiniMax · M2 · ${formatContextWindow(204_800)}`, contextWindowTokens: 204_800 },
+];
+
+const client = process.env.ANTHROPIC_API_KEY
+  ? new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY })
+  : null;
+const configuredCodexModel = process.env.CODEX_MODEL?.trim();
+const codexModelId = (slug: string) => `codex:${slug}`;
+const defaultModel = DEFAULT_PROVIDER === "codex"
+  ? codexModelId(configuredCodexModel || "gpt-6.1-sol")
+  : process.env.PROXY_DEFAULT_MODEL ?? "MiniMax-M3";
 
 const app = express();
 app.use(express.json({ limit: "8mb" }));
@@ -74,13 +95,34 @@ function matchOrigin(pattern: string, origin: string): boolean {
 }
 
 app.get("/health", (_req, res) => {
-  res.json({ ok: true, models: ADVERTISED_MODELS.length });
+  res.json({ ok: true, provider: "mixed", defaultProvider: DEFAULT_PROVIDER });
 });
 
-app.get("/models", (_req, res) => {
+app.get("/models", async (_req, res) => {
+  const codexModels = await getCodexModels();
+  const models = [
+    ...MINIMAX_MODELS,
+    ...codexModels.map((model) => {
+      const contextWindowTokens = OPENAI_CONTEXT_WINDOWS[model.slug];
+      return {
+        id: codexModelId(model.slug),
+        label: `ChatGPT aboneliği · ${model.displayName}${contextWindowTokens ? ` · ${formatContextWindow(contextWindowTokens)}` : " · bağlam uzunluğu doğrulanmadı"}`,
+        reasoningEfforts: model.reasoningEfforts,
+        ...(model.defaultReasoningEffort ? { defaultReasoningEffort: model.defaultReasoningEffort } : {}),
+        ...(contextWindowTokens ? { contextWindowTokens } : {}),
+        ...(model.slug === (configuredCodexModel || "gpt-6.1-sol") ? { recommended: true } : {}),
+      };
+    }),
+  ];
+  const selectedDefault = models.some((model) => model.id === defaultModel)
+    ? defaultModel
+    : DEFAULT_PROVIDER === "codex" && codexModels[0]
+      ? codexModelId(codexModels[0].slug)
+      : "MiniMax-M3";
   res.json({
-    default: process.env.PROXY_DEFAULT_MODEL ?? "MiniMax-M3",
-    models: ADVERTISED_MODELS,
+    default: selectedDefault,
+    provider: "mixed",
+    models,
   });
 });
 
@@ -173,48 +215,56 @@ app.post("/categorize", async (req: Request, res: Response) => {
     let partial = false;
     let failedBatches: Array<{ batchIndex: number; error: string }> | undefined;
 
-    const result = await categorize(
-      client,
-      {
-        items: body.items,
-        customers: body.customers,
-        model: body.model,
-        overrides: body.overrides ?? [],
+    const request: CategorizeRequest = {
+      items: body.items,
+      customers: body.customers,
+      model: body.model,
+      reasoningEffort: body.reasoningEffort,
+      overrides: body.overrides ?? [],
+    };
+    const progress = {
+      signal: (req as unknown as { signal?: AbortSignal }).signal,
+      onBatchStart: (i: number, total: number, size: number) => {
+        lastTotal = total;
+        lastSize = size;
+        write("batch-start", { i, total, size });
       },
-      {
-        signal: (req as unknown as { signal?: AbortSignal }).signal,
-        onBatchStart: (i, total, size) => {
-          lastTotal = total;
-          lastSize = size;
-          write("batch-start", { i, total, size });
-        },
-        onBatchDone: (i, total, matches) => {
-          allMatches.push(...matches);
-          write("batch-done", {
-            i,
-            total,
-            matches,                          // full ItemMatch[] — see header comment
-            accumulated: allMatches.length,
-          });
-        },
-        onBatchTimeout: (i, total, timeoutMs, consecutiveTimeouts) => {
-          write("batch-timeout", {
-            i,
-            total,
-            timeoutMs,
-            consecutiveTimeouts,
-          });
-        },
+      onBatchDone: (i: number, total: number, matches: ItemMatch[]) => {
+        allMatches.push(...matches);
+        write("batch-done", {
+          i,
+          total,
+          matches,                          // full ItemMatch[] — see header comment
+          accumulated: allMatches.length,
+        });
       },
-    );
+      onBatchTimeout: (
+        i: number,
+        total: number,
+        timeoutMs: number,
+        consecutiveTimeouts: number,
+      ) => {
+        write("batch-timeout", { i, total, timeoutMs, consecutiveTimeouts });
+      },
+    };
+
+    const selectedModel = request.model ?? defaultModel;
+    const isCodex = selectedModel.startsWith("codex:");
+    const routedRequest = isCodex
+      ? { ...request, model: selectedModel.slice("codex:".length) }
+      : { ...request, model: selectedModel };
+    if (!isCodex && !client) {
+      throw new Error("MiniMax is selected, but ANTHROPIC_API_KEY is not configured in the AI proxy.");
+    }
+    const result = isCodex
+      ? await categorizeWithCodex(routedRequest, progress)
+      : await categorize(client!, routedRequest, progress);
 
     partial = result.partial ?? false;
     failedBatches = result.failedBatches;
 
-    const model =
-      body.model ?? process.env.PROXY_DEFAULT_MODEL ?? "MiniMax-M3";
     write("done", {
-      model,
+      model: result.model,
       batches: lastTotal,
       items: lastSize,
       matches: result.matches,
@@ -254,9 +304,8 @@ app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
 
 app.listen(PORT, () => {
   console.log(`[hatali-proxy] listening on http://localhost:${PORT}`);
-  console.log(
-    `[hatali-proxy] base URL: ${process.env.ANTHROPIC_BASE_URL ?? "(default Anthropic)"}`,
-  );
-  console.log(`[hatali-proxy] default model: ${process.env.PROXY_DEFAULT_MODEL ?? "MiniMax-M3"}`);
+  console.log(`[hatali-proxy] default provider: ${DEFAULT_PROVIDER}`);
+  console.log(`[hatali-proxy] MiniMax base URL: ${process.env.ANTHROPIC_BASE_URL ?? "(default Anthropic)"}`);
+  console.log(`[hatali-proxy] default model: ${defaultModel}`);
   console.log(`[hatali-proxy] allowed origins: ${allowed.join(", ") || "(none)"}`);
 });
