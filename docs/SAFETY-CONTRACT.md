@@ -84,6 +84,10 @@ If a future feature genuinely needs batch automation, **that feature
 must NOT land until Tolga approves it in writing**, and this contract is
 updated accordingly.
 
+### Manual FIFO at the existing Review button
+
+The operator approved accepting multiple manual clicks and sending their requests in order. Each click fixes one firm's selected transaction IDs and writes a durable receipt. The handler waits for the dispatch lock before sending that one request. Review never enqueues a charge from AI output, renders, or timers. Navigation or a restart does not replay unsent receipts. A reopened Review shows them as unsent and lets the operator remove them before making a fresh selection. A failed request is recorded and releases the dispatch lock without an automatic retry.
+
 ## Rule 3 — Tests never touch live
 
 All HTTP calls from tests go to `127.0.0.1` / `localhost`. The guard

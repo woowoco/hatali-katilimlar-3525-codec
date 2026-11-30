@@ -47,7 +47,7 @@ export function buildSystemPrompt(): string {
     "Context:",
     "- Subscribers send SMS messages to short code 3525 with two keyword fields (keyword1, keyword2) plus optional body text (msgContent).",
     "- The system already matched most messages to a paying customer (firm). The ones that DID NOT match are listed below — they need to be charged manually to the correct firm.",
-    "- You will be given the full customer list as numbered entries (1., 2., 3., …). Each entry has a firm name; the index number is the identifier you emit as `suggestedAccountEuId`. The proxy will translate the index back to the real account id before charging, so you MUST use the integer index from the list — do NOT invent or repeat UUIDs.",
+    "- You will be given a customer catalog as numbered entries (1., 2., 3., …). Each entry has a firm name; the index number is the identifier you emit as `suggestedAccountEuId`. The proxy will translate the index back to the real account id before charging, so you MUST use the integer index from the list — do NOT invent or repeat UUIDs.",
     "- If NO customer in the list is a good match for a transaction, set `suggestedAccountEuId` to JSON null (not the string \"null\", not 0). The UI will list those under 'Codec'e ücretlendir' so a human can charge them manually to the system Codec account.",
     "- READ-ONLY: you are only classifying transactions. You must NEVER trigger charging, NEVER suggest bulk auto-charges, NEVER decide that any group should be auto-billed. The human operator opens each row manually and clicks 'Tümünü ücretlendir' or 'Seçili' to charge — your job ends at producing the keyword-table suggestions.",
     "",
@@ -94,10 +94,40 @@ export function buildSystemPrompt(): string {
 }
 
 /** Build the user message: customer list + this batch's items. */
+export type CandidateScope = ReadonlyMap<number, ReadonlySet<string>>;
+
+/** Keep original catalog indices stable. Records with weak or conflicting
+ * evidence keep access to the complete catalog.
+ */
+export function scopeCandidates(items: UnmatchedItem[], customers: Customer[], rules: KeywordOverride[]): CandidateScope {
+  const evidence = buildEvidenceIndex(customers, rules);
+  const scoped = new Map<number, ReadonlySet<string>>();
+  for (const item of items) {
+    const { ids, hit, stale } = evidence(item);
+    if (!stale && hit && ids.size === 1) scoped.set(item.transactionId, ids);
+  }
+  return scoped;
+}
+
+export function planBatches(items: UnmatchedItem[], customers: Customer[], rules: KeywordOverride[]): UnmatchedItem[][] {
+  const scope = scopeCandidates(items, customers, rules);
+  if (!scope.size || scope.size === items.length) return chunkItems(items);
+  const narrow = items.filter(item => scope.has(item.transactionId));
+  const wide = items.filter(item => !scope.has(item.transactionId));
+  const narrowBatches = chunkItems(narrow);
+  const wideBatches = chunkItems(wide);
+  if (narrowBatches.length + wideBatches.length <= Math.ceil(items.length / BATCH_SIZE)) {
+    return [...narrowBatches, ...wideBatches];
+  }
+  // Fill the last wide batch with the small remainder to keep call count flat.
+  return [...narrowBatches.slice(0, -1), ...chunkItems([...wide, ...narrowBatches.at(-1)!])];
+}
+
 export function buildUserPrompt(
   customers: Customer[],
   items: UnmatchedItem[],
   overrides: KeywordOverride[] = [],
+  scope?: CandidateScope,
 ): string {
   // Customer lines use 1-based integer indices instead of the 36-char
   // UUID. The LLM echoes the index as `suggestedAccountEuId`; the proxy
@@ -105,18 +135,21 @@ export function buildUserPrompt(
   // before returning the match to the extension. Saves ~13 tokens per
   // customer per call — at 627 customers × 15 batches that's ~120k
   // input tokens per run.
-  const customerLines = customers.map(
-    (c, i) => `${i + 1}. name=${c.name}`,
-  );
-
-  const itemLines = items.map(
-    (it) =>
-      `tx=${it.transactionId} | phone=${it.phone} | kw1="${truncate(it.keyword1, 40)}" | kw2="${truncate(it.keyword2, 40)}" | body="${truncate(it.msgContent, 80)}"`,
-  );
-
-  const sections: string[] = [
-    `=== CUSTOMERS (${customers.length}) — emit the index number (1..${customers.length}) as suggestedAccountEuId ===`,
-    customerLines.join("\n"),
+  const compact = items.length > 0 && scope?.size === items.length;
+  const included = compact ? new Set([...scope.values()].flatMap(ids => [...ids])) : undefined;
+  const catalog = customers.map((customer, i) => ({ ...customer, index: i + 1 }));
+  const indices = new Map(catalog.map(c => [c.acntEuId, c.index]));
+  const customerLines = catalog.filter(c => !included || included.has(c.acntEuId))
+    .map(c => `${c.index}. name=${c.name}`);
+  const itemLines = items.map(it => {
+    const ids = scope?.get(it.transactionId);
+    const fields = JSON.stringify({ kw1: it.keyword1, kw2: it.keyword2, body: it.msgContent });
+    return `tx=${it.transactionId} | ${fields}${ids ? " | candidates=" + [...ids].map(id => indices.get(id)).join(",") : ""}`;
+  });
+  const sections = [
+    `=== CUSTOMERS (${customerLines.length}) — emit the numbered catalog reference ===`,
+    customerLines.join("\\n"),
+    "Only choose indices listed for the transaction when candidates are specified. An unlisted index will be rejected.",
     "",
   ];
 
@@ -200,12 +233,13 @@ function buildOverrideFragment(
   const norm = (s: string) => s.trim().toLowerCase();
   const customerIndexByName = new Map<string, number>();
   customers.forEach((c, i) => {
-    if (c.name) customerIndexByName.set(norm(c.name), i + 1);
+    const key = norm(c.name);
+    customerIndexByName.set(key, customerIndexByName.has(key) ? 0 : i + 1);
   });
 
   const rules: Record<string, unknown>[] = usable.map((ov) => {
     const idx = customerIndexByName.get(norm(ov.accountName));
-    const resolved = idx !== undefined;
+    const resolved = idx !== undefined && idx > 0;
     // Resolve UUID → integer index only when the rule's stored UUID
     // matches the canonical UUID we have on file for that customer.
     // A null UUID on the rule side is fine (operator may have added
@@ -263,11 +297,6 @@ function buildOverrideFragment(
     "integer back to the real UUID before charging.";
 
   return header + "\n```json\n{\n  \"rules\": [\n" + ruleJson + "\n  ]\n}\n```\n" + footer;
-}
-
-function truncate(s: string, n: number): string {
-  if (!s) return "";
-  return s.length > n ? s.slice(0, n) + "…" : s;
 }
 
 // --- Tool schema for structured output ----------------------------------------
@@ -364,12 +393,179 @@ export interface ValidateResult {
  * - Auto-promotes 'no firm' cases (`suggestedAccountEuId === null`) so the
  *   UI renders them under "Codec'e ücretlendir".
  */
+function buildEvidenceIndex(customers: Customer[], rules: KeywordOverride[]) {
+  const names = new Map<string, Customer[]>();
+  const normalize = (s: string) => s.toLocaleLowerCase("tr-TR").replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  const generic = /^(iptal|ıptal|evet|hayır|hayir|ödeme|odeme|onay|ret)$/iu;
+  const fold = (term: string) => term.normalize("NFD").replace(/\p{M}/gu, "").replaceAll("ı", "i");
+  const aliasesByToken = new Map<string, { id: string; term: string }[]>();
+  const foldedAliases = new Map<string, Map<string, Set<string>>>();
+  const compactAliases = new Map<string, Set<string>>();
+  const cancellationAccounts = new Map<string, Set<string>>();
+  for (const customer of customers) {
+    const key = customer.name.trim().toLowerCase();
+    names.set(key, [...(names.get(key) ?? []), customer]);
+    const aliases = customer.name.split(/\s+----\s+/);
+    const code = fold(normalize(aliases[0])).replaceAll(" ", "");
+    const cancellation = /^([a-z]{2,})iptal$/.exec(code);
+    if (cancellation) {
+      const prefix = cancellation[1];
+      const ids = cancellationAccounts.get(prefix) ?? new Set<string>();
+      ids.add(customer.acntEuId);
+      cancellationAccounts.set(prefix, ids);
+    }
+    for (const alias of aliases) {
+      const term = normalize(alias);
+      if (term.length <= 1 || generic.test(term)) continue;
+      const token = term.split(" ", 1)[0];
+      const entries = aliasesByToken.get(token) ?? [];
+      entries.push({ id: customer.acntEuId, term });
+      aliasesByToken.set(token, entries);
+      const folded = fold(term);
+      if (folded.length < 4) continue;
+      const first = folded.split(" ", 1)[0];
+      const byTerm = foldedAliases.get(first) ?? new Map<string, Set<string>>();
+      const ids = byTerm.get(folded) ?? new Set<string>();
+      ids.add(customer.acntEuId);
+      byTerm.set(folded, ids);
+      foldedAliases.set(first, byTerm);
+      const compact = folded.replaceAll(" ", "");
+      if (compact.length >= 6) {
+        const compactIds = compactAliases.get(compact) ?? new Set<string>();
+        compactIds.add(customer.acntEuId);
+        compactAliases.set(compact, compactIds);
+      }
+    }
+  }
+  const prepared = rules.map(rule => {
+    const firms = names.get(rule.accountName.trim().toLowerCase()) ?? [];
+    const firm = firms.length === 1 ? firms[0] : undefined;
+    return { rule, id: firm && (!rule.acntEuId || rule.acntEuId === firm.acntEuId) ? firm.acntEuId : null };
+  });
+  return (item: UnmatchedItem) => {
+    const hits: { id: string; field: MatchField; term: string; strong: boolean; folded?: boolean; modelOnly?: boolean; compound?: boolean }[] = [];
+    let stale = false;
+    // Opt-out catalog codes can arrive as a brand and an action in two fields.
+    // Only accept a leading 0 as O in that brand slot and with a catalog-backed action.
+    const marker = fold(normalize(item.keyword1 ?? ""));
+    const action = fold(normalize(item.keyword2 ?? ""));
+    if (/^[a-z]{2,}$|^0[a-z]+$/.test(marker) && (action === "iptal" || action === "ipta")) {
+      const brand = marker.replace(/^0/, "o");
+      for (const id of cancellationAccounts.get(brand) ?? []) {
+        hits.push({ id, field: "keyword1", term: marker, strong: true, compound: true, folded: true });
+      }
+    }
+    for (const field of ["keyword1", "keyword2", "msgContent"] as const) {
+      const raw = item[field] ?? "";
+      if (!raw.trim()) continue;
+      const normalized = normalize(raw);
+      const tokens = " " + normalized + " ";
+      for (const token of new Set(normalized.split(" "))) {
+        for (const { id, term } of aliasesByToken.get(token) ?? []) {
+          if (tokens.includes(" " + term + " ")) hits.push({ id, field, term, strong: true });
+        }
+      }
+      const exactTerms = new Set(hits.filter(hit => hit.field === field).map(hit => fold(hit.term)));
+      const folded = fold(normalized);
+      const padded = " " + folded + " ";
+      for (const token of new Set(folded.split(" "))) {
+        for (const [term, ids] of foldedAliases.get(token) ?? []) {
+          if (exactTerms.has(term) || !padded.includes(" " + term + " ")) continue;
+          for (const id of ids) hits.push({ id, field, term, strong: ids.size === 1, folded: true });
+        }
+      }
+      // Joined or separated tokens are weaker evidence. A model may confirm
+      // a catalog hit with a literal quote; the local pass leaves it pending.
+      const tokensToJoin = new Set([folded.replaceAll(" ", ""), ...folded.split(" ")]);
+      for (const term of tokensToJoin) {
+        const ids = compactAliases.get(term);
+        if (!ids || hits.some(hit => hit.field === field && fold(hit.term).replaceAll(" ", "") === term)) continue;
+        for (const id of ids) hits.push({ id, field, term, strong: false, modelOnly: ids.size === 1 });
+      }
+      const text = raw.toLowerCase();
+      for (const { rule, id } of prepared) {
+        for (const word of rule.keywords) {
+          const kw = word.trim().toLowerCase();
+          if (!kw) continue;
+          if (rule.matchMode === "exact" ? text.trim() !== kw : !text.includes(kw)) continue;
+          if (!id) stale = true;
+          else hits.push({ id, field, term: generic.test(kw) ? "" : normalize(word), strong: rule.matchMode === "exact" || tokens.includes(" " + normalize(word) + " ") });
+        }
+      }
+    }
+    return {
+      ids: new Set(hits.map(h => h.id)), stale,
+      hit: hits.find(h => h.term && h.strong), hits,
+      supports(id: string, field: MatchField, quote: string) {
+        const normalizedQuote = normalize(quote);
+        return hits.some(h => {
+          if (h.id !== id || h.field !== field || !h.term) return false;
+          if (h.modelOnly) return fold(normalizedQuote).replaceAll(" ", "") === h.term;
+          return h.strong && (" " + (h.folded ? fold(normalizedQuote) : normalizedQuote) + " ").includes(" " + h.term + " ");
+        });
+      },
+    };
+  };
+}
+
+export const LOOKUP_EVIDENCE_TOOL = {
+  name: "lookup_firm_evidence",
+  description: "Return catalog and rule evidence for up to five difficult transactions in the current batch.",
+  input_schema: {
+    type: "object" as const,
+    properties: { transactionIds: { type: "array", maxItems: 5, items: { type: "integer" } } },
+    required: ["transactionIds"],
+    additionalProperties: false,
+  },
+};
+
+export function lookupFirmEvidence(input: unknown, items: UnmatchedItem[], customers: Customer[], rules: KeywordOverride[]) {
+  const requested = (input as { transactionIds?: unknown } | null)?.transactionIds;
+  const byId = new Map(items.map(item => [item.transactionId, item]));
+  if (!Array.isArray(requested) || !requested.length || requested.length > 5 ||
+      requested.some(id => !Number.isSafeInteger(id) || !byId.has(id))) {
+    return { error: "Supply up to five transaction IDs from this batch." };
+  }
+  const evidence = buildEvidenceIndex(customers, rules);
+  const indices = new Map(customers.map((c, i) => [c.acntEuId, i + 1]));
+  return [...new Set<number>(requested)].map(transactionId => {
+    const { hits, stale } = evidence(byId.get(transactionId)!);
+    return { transactionId, stale, hits: hits.slice(0, 12).map(hit => ({
+      candidate: indices.get(hit.id), field: hit.field, term: hit.term, strong: hit.strong, compound: hit.compound,
+    })) };
+  });
+}
+
+export function classifyLocally(items: UnmatchedItem[], customers: Customer[], rules: KeywordOverride[]): ItemMatch[] {
+  const evidence = buildEvidenceIndex(customers, rules);
+  const byId = new Map(customers.map(c => [c.acntEuId, c]));
+  return items.map(item => {
+    const { ids, hit, stale } = evidence(item);
+    const firm = !stale && ids.size === 1 && hit ? byId.get(hit.id) : undefined;
+    const field = hit?.field ?? "keyword1";
+    return {
+      transactionId: item.transactionId, matchedField: field, matchedValue: hit ? item[field] : "",
+      suggestedAccountEuId: firm?.acntEuId ?? null, suggestedAccountName: firm?.name ?? null,
+      reviewStatus: firm ? "suggested" : ids.size > 1 ? "conflict" : "incomplete",
+      keywordGroup: normalizeGroup(hit?.term), confidence: firm ? "high" : "low",
+      reasoning: firm ? (hit?.compound
+        ? "İki anahtar kelime birlikte tekil iptal hesabına uyuyor."
+        : "Tek firmaya ait katalog veya kural kanıtı bulundu.") :
+        stale ? "Kural güncel katalogda doğrulanamadı." : ids.size > 1 ? "Birden fazla firma kanıtı var." : "Yerel kanıt yetersiz.",
+    };
+  });
+}
+
 export function validateMatches(
   raw: readonly unknown[],
   items: UnmatchedItem[],
   customers: Customer[] = [],
+  overrides: KeywordOverride[] = [],
+  scope?: CandidateScope,
 ): ValidateResult {
-  const itemIds = new Set(items.map((i) => i.transactionId));
+  const inputById = new Map(items.map(i => [i.transactionId, i]));
+  const byUuid = new Map(customers.map(c => [c.acntEuId, c]));
+  const evidence = buildEvidenceIndex(customers, overrides);
   const seen = new Set<number>();
   const cleaned: ItemMatch[] = [];
   const invalid: unknown[] = [];
@@ -385,7 +581,7 @@ export function validateMatches(
       invalid.push(candidate);
       continue;
     }
-    if (!itemIds.has(tx as number)) {
+    if (!inputById.has(tx as number)) {
       console.warn(
         `[validateMatches] dropping match referencing unknown transactionId ${tx}`,
       );
@@ -413,15 +609,36 @@ export function validateMatches(
       customers,
     );
 
+    const item = inputById.get(tx as number)!;
+    const value = typeof m.matchedValue === "string" ? m.matchedValue : "";
+    const cited = value.trim() !== "" && (item[matchedField] ?? "").includes(value);
+    const signals = evidence(item);
+    const firm = resolvedEuId ? byUuid.get(resolvedEuId) : undefined;
+    let reviewStatus: ItemMatch["reviewStatus"] = "suggested";
+    let reason = typeof m.reasoning === "string" ? m.reasoning : "";
+    if ((!firm && m.suggestedAccountEuId !== null) || !customers.length || signals.stale ||
+        !VALID_MATCH_FIELDS.has(m.matchedField as MatchField) ||
+        (!cited && !firm && [item.keyword1, item.keyword2, item.msgContent].some(s => s?.trim())) ||
+        !["low", "medium", "high"].includes(m.confidence ?? "") || typeof m.keywordGroup !== "string") {
+      reviewStatus = "incomplete";
+      reason = "Firma kataloğu, kural veya model yanıtı doğrulanamadı.";
+    } else if ((firm && scope?.has(tx as number) && !scope.get(tx as number)?.has(firm.acntEuId)) || signals.ids.size > 1 || (firm && (!cited || !signals.supports(firm.acntEuId, matchedField, value))) ||
+        (!firm && (signals.ids.size > 0 || sanitizeAccountName(m.suggestedAccountName)))) {
+      reviewStatus = "conflict";
+      reason = "Firma ve alan kanıtı tek bir doğrulanmış öneride birleşmedi.";
+    } else if (!firm) {
+      reviewStatus = "unmatched";
+    }
     cleaned.push({
+      reviewStatus,
       transactionId: tx as number,
       matchedField,
-      matchedValue: m.matchedValue ?? "",
+      matchedValue: value,
       keywordGroup: normalizeGroup(m.keywordGroup),
       suggestedAccountEuId: resolvedEuId,
-      suggestedAccountName: sanitizeAccountName(m.suggestedAccountName),
+      suggestedAccountName: firm?.name ?? null,
       confidence: m.confidence ?? "low",
-      reasoning: m.reasoning ?? "",
+      reasoning: reason,
     });
   }
 

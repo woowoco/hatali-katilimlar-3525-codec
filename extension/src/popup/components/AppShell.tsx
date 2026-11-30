@@ -10,7 +10,7 @@ interface Props {
   settings: Settings;
   setSettings: (s: Settings) => void;
   session: SessionState;
-  setSession: (s: SessionState) => void;
+  setSession: React.Dispatch<React.SetStateAction<SessionState>>;
   version: string;
 }
 

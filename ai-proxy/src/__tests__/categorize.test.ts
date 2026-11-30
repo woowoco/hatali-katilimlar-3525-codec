@@ -87,6 +87,34 @@ describe("categorize", () => {
     process.env.PROXY_DEFAULT_MODEL = "MiniMax-M3";
   });
 
+  it("executes one read-only evidence round before the final annotations", async () => {
+    const client = makeFakeClient({ responses: [
+      { model: "MiniMax-M3.1-Flash-Preview", content: [{
+        type: "tool_use", id: "lookup", name: "lookup_firm_evidence",
+        input: { transactionIds: [items[0].transactionId] },
+      }] },
+      responseFor(items),
+    ] });
+    const result = await categorize(client as never, {
+      items, customers: [customer], model: "MiniMax-M3.1-Flash-Preview",
+    });
+    expect(result.matches).toHaveLength(items.length);
+    expect(client.messages.create).toHaveBeenCalledTimes(2);
+    expect(client.messages.create.mock.calls[1][0]).toMatchObject({
+      tool_choice: { type: "tool", name: "item_annotations" },
+      messages: expect.arrayContaining([{ role: "user", content: [
+        expect.objectContaining({ type: "tool_result", tool_use_id: "lookup" }),
+      ] }]),
+    });
+  });
+
+  it("bounds repeated empty repair replies to one extra call", async () => {
+    const client = makeFakeClient({ responses: [responseFor([]), responseFor([])] });
+    const result = await categorize(client as never, { items, customers: [customer] });
+    expect(client.messages.create).toHaveBeenCalledTimes(2);
+    expect(result.matches.every(m => m.reviewStatus === "incomplete")).toBe(true);
+  });
+
   it("returns one match per input item across batches", async () => {
     const client = makeFakeClient({
       responses: [responseFor(items), responseFor([])],

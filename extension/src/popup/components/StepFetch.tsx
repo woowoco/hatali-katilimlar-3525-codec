@@ -5,7 +5,7 @@ import {
   getCustomersToBeCharged,
   getUnmatchedList,
 } from "../../lib/api.js";
-import { EMPTY_SESSION, saveSession, type SessionState } from "../../lib/store.js";
+import { EMPTY_SESSION, publishFetch, saveSession, type SessionState } from "../../lib/store.js";
 import type { Customer } from "../../types.js";
 import type { RouteCtx } from "../App.js";
 import { OverrideEditor } from "./OverrideEditor.js";
@@ -36,27 +36,21 @@ export function StepFetch() {
     setCustomersProgress("running");
 
     try {
-      const customers = await getCustomersToBeCharged(
-        settings.sessionId,
-        settings.demoMode,
-      );
-      setSession({ ...session, customers });
+      const [customers, items] = await Promise.all([
+        getCustomersToBeCharged(settings.sessionId, settings.demoMode),
+        getUnmatchedList(settings.sessionId, undefined, settings.demoMode),
+      ]);
       setCustomersProgress("done");
-
-      const items = await getUnmatchedList(
-        settings.sessionId,
-        undefined,
-        settings.demoMode,
-      );
 
       const next: SessionState = {
         ...EMPTY_SESSION,
+        loadId: crypto.randomUUID(),
+        source: settings.demoMode ? "demo" : "live",
         customers,
         items,
         fetchedAt: new Date().toISOString(),
       };
-      await saveSession(next);
-      setSession(next);
+      setSession(await publishFetch(next));
       toast.push(
         `${items.length} kayıt · ${customers.length} firma çekildi`,
         "success",

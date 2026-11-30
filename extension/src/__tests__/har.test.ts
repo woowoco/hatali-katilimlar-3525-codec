@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { extractSessionFromHar } from "../lib/har.js";
+import { extractSessionFromHar, inspectHarSession } from "../lib/har.js";
 
 const SAMPLE_HAR = JSON.stringify({
   log: {
@@ -78,4 +78,12 @@ describe("extractSessionFromHar", () => {
   it("returns undefined for empty HAR", () => {
     expect(extractSessionFromHar(JSON.stringify({ log: { entries: [] } }))).toBeUndefined();
   });
+});
+
+it("reports empty captures separately from missing or invalid headers", () => {
+  expect(inspectHarSession('{"log":{"entries":[]}}').status).toBe("empty-har");
+  expect(inspectHarSession('{"log":{"entries":[{"request":{"headers":[]}}]}}').status).toBe("missing-header");
+  expect(inspectHarSession('{"log":{"entries":[{"request":{"headers":[{"name":"sessionid","value":""}]}}]}}').status)
+    .toBe("invalid-header");
+  expect(inspectHarSession("\uFEFF" + SAMPLE_HAR).status).toBe("found");
 });

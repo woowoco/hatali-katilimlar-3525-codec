@@ -12,6 +12,8 @@ import { DEFAULT_SETTINGS } from "../types.js";
 
 const SETTINGS_KEY = "settings.v1";
 const SESSION_KEY = "session.v1"; // session-scoped state: customers, items, matches
+const CHECKPOINT_KEY = "analysis.checkpoint.v1";
+const ACTIVE_ANALYSIS_KEY = "analysis.active.v1";
 const AUDIT_KEY = "audit.v1"; // history of every Charged POST sent
 // v1 stores a bare KeywordOverride[] array. v2 stores an envelope
 // `{ version: 2, rules: KeywordOverride[] }`. See
@@ -44,6 +46,9 @@ export type Firm = {
 };
 
 export interface SessionState {
+  source?: "live" | "demo";
+  loadId?: string;
+  analysisId?: string;
   customers: Customer[];
   items: Item[];
   matches: ItemMatch[] | null;
@@ -105,27 +110,216 @@ export const EMPTY_SESSION: SessionState = {
   txFirmOverrides: {},
 };
 
+type AnalysisProgress = Pick<SessionState, "model" | "lastBatches" | "lastItemsCount">;
+interface AnalysisCheckpoint extends AnalysisProgress {
+  loadId: string;
+  analysisId: string;
+  completed: ItemMatch[];
+}
+
 export async function loadSession(): Promise<SessionState> {
-  const raw = await chrome.storage.local.get(SESSION_KEY);
-  return { ...EMPTY_SESSION, ...(raw[SESSION_KEY] ?? {}) };
+  const raw = await chrome.storage.local.get([SESSION_KEY, CHECKPOINT_KEY]);
+  const session: SessionState = { ...EMPTY_SESSION, ...raw[SESSION_KEY] };
+  const checkpoint = raw[CHECKPOINT_KEY] as AnalysisCheckpoint | null | undefined;
+  if (!session.matches || !checkpoint || checkpoint.loadId !== session.loadId ||
+      checkpoint.analysisId !== session.analysisId) return session;
+  const completed = new Map(checkpoint.completed.map(match => [match.transactionId, match]));
+  return {
+    ...session, model: checkpoint.model, lastBatches: checkpoint.lastBatches,
+    lastItemsCount: checkpoint.lastItemsCount,
+    matches: session.matches.map(match => match && (completed.get(match.transactionId) ?? match)),
+  };
+}
+
+/** Save only in-flight annotations. The catalog, original records and
+ * operator edits stay in the session and are written once at finalization.
+ */
+export async function checkpointAnalysis(base: SessionState, completed: ItemMatch[], progress: AnalysisProgress): Promise<void> {
+  await sessionLock(async () => {
+    const current = (await chrome.storage.local.get(ACTIVE_ANALYSIS_KEY))[ACTIVE_ANALYSIS_KEY];
+    if (!base.analysisId || !base.loadId || current?.loadId !== base.loadId || current.analysisId !== base.analysisId) {
+      throw new Error("Veri veya analiz değişti. İncelemeyi yeniden açın.");
+    }
+    await chrome.storage.local.set({
+      [CHECKPOINT_KEY]: { ...progress, loadId: base.loadId, analysisId: base.analysisId, completed } satisfies AnalysisCheckpoint,
+    });
+  });
 }
 
 export async function saveSession(session: SessionState): Promise<void> {
-  await chrome.storage.local.set({ [SESSION_KEY]: session });
+  await sessionLock(async () => chrome.storage.local.set({
+    [SESSION_KEY]: session, [CHECKPOINT_KEY]: null, [ACTIVE_ANALYSIS_KEY]: activeAnalysis(session),
+  }));
+}
+
+function activeAnalysis(session: SessionState) {
+  return session.analysisId && session.loadId ? { analysisId: session.analysisId, loadId: session.loadId } : null;
+}
+
+export async function sessionLock<T>(write: () => Promise<T>): Promise<T> {
+  // Chrome extension pages share this origin lock across popup windows.
+  return globalThis.navigator?.locks ? navigator.locks.request("3525-session", write) : write();
+}
+
+export async function updateSession(base: SessionState, changes: Partial<SessionState>): Promise<SessionState> {
+  return sessionLock(async () => {
+    const current = await loadSession();
+    if (current.loadId !== base.loadId || current.fetchedAt !== base.fetchedAt ||
+        current.analysisId !== base.analysisId) throw new Error("Veri veya analiz değişti. İncelemeyi yeniden açın.");
+    for (const field of ["txFirmOverrides", "ignoredIds", "chargedIds"] as const) {
+      if (field in changes && JSON.stringify(base[field]) !== JSON.stringify(current[field])) {
+        throw new Error("İşlem başka bir görünümde değiştirildi. İncelemeyi yeniden açın.");
+      }
+    }
+    const next = { ...current, ...changes };
+    await chrome.storage.local.set({
+      [SESSION_KEY]: next,
+      ...("matches" in changes || "analysisId" in changes ? {
+        [CHECKPOINT_KEY]: null,
+        [ACTIVE_ANALYSIS_KEY]: "analysisId" in changes ? activeAnalysis(next) : null,
+      } : {}),
+    });
+    return next;
+  });
+}
+
+/** Publish one complete fetch. Preserve decisions only for the same source
+ * and unchanged source records. Old group edits become explicit per-ID edits.
+ */
+export async function publishFetch(next: SessionState): Promise<SessionState> {
+  return sessionLock(async () => {
+    const previous = await loadSession();
+    const values: Record<string, unknown> = {};
+    if (!previous.source && previous.items.length) values["session.legacy.v1"] = previous;
+    if (previous.source === next.source) {
+      const oldItems = new Map(previous.items.map(i => [i.transactionId, i]));
+      const oldMatches = new Map(previous.matches?.filter(Boolean).map(m => [m.transactionId, m]));
+      const overrides: Record<number, Firm> = {};
+      for (const item of next.items) {
+        const id = item.transactionId;
+        const old = oldItems.get(id);
+        if (!old || old.id !== item.id || old.msgDate !== item.msgDate || old.keyword1 !== item.keyword1 ||
+            old.keyword2 !== item.keyword2 || old.msgContent !== item.msgContent || old.phone !== item.phone) continue;
+        const match = oldMatches.get(id);
+        const override = previous.txFirmOverrides[id] ?? (match && previous.firmOverrides[match.keywordGroup]);
+        if (override) overrides[id] = override;
+      }
+      const ids = new Set(next.items.map(i => i.transactionId));
+      next = { ...next, chargedIds: previous.chargedIds.filter(id => ids.has(id)),
+        ignoredIds: previous.ignoredIds.filter(id => ids.has(id)), txFirmOverrides: overrides };
+    }
+    await chrome.storage.local.set({ ...values, [SESSION_KEY]: next, [CHECKPOINT_KEY]: null, [ACTIVE_ANALYSIS_KEY]: null });
+    return next;
+  });
 }
 
 export async function clearSession(): Promise<void> {
-  await chrome.storage.local.remove(SESSION_KEY);
+  await sessionLock(() => chrome.storage.local.remove([SESSION_KEY, CHECKPOINT_KEY, ACTIVE_ANALYSIS_KEY]));
+}
+
+// A pending receipt survives popup closure and session replacement. Use separate
+// namespaces because demo transaction IDs need not be unique in live data.
+export interface PendingCharge {
+  accountEuId: string;
+  ids: number[];
+  sentAt: string;
+  confirmed: boolean;
+  phase?: "queued" | "sending";
+}
+export function receiptKey(demo: boolean): string {
+  return demo ? "charge.pending.demo.v1" : "charge.pending.live.v1";
+}
+export async function pendingCharges(demo: boolean): Promise<PendingCharge[]> {
+  const key = receiptKey(demo);
+  return (await chrome.storage.local.get(key))[key] ?? [];
+}
+
+/** Claim a manually queued request before its only POST. */
+export async function startPendingCharge(
+  demo: boolean, receipt: PendingCharge, base: SessionState, operatorSessionId: string,
+  verify: (current: SessionState) => void,
+): Promise<void> {
+  await sessionLock(async () => {
+    const key = receiptKey(demo);
+    const [current, settings, receipts] = await Promise.all([
+      loadSession(), loadSettings(), pendingCharges(demo),
+    ]);
+    if (current.loadId !== base.loadId || current.analysisId !== base.analysisId ||
+        current.source !== base.source || settings.demoMode !== demo || settings.sessionId !== operatorSessionId) {
+      throw new Error("Oturum değişti. Kuyruktaki istek gönderilmedi.");
+    }
+    const entry = receipts.find(r => r.sentAt === receipt.sentAt && r.accountEuId === receipt.accountEuId);
+    if (entry?.phase !== "queued") throw new Error("Kuyruk kaydı değişti. İstek gönderilmedi.");
+    verify(current);
+    await chrome.storage.local.set({ [key]: receipts.map(r => r === entry ? { ...r, phase: "sending" } : r) });
+  });
+}
+
+/** Resolve just one durable receipt. Use the latest stored session so
+ * simultaneous successful responses cannot replace one another's IDs.
+ */
+export async function settlePendingCharge(
+  demo: boolean, receipt: PendingCharge, loadId: string | undefined,
+  outcome: "rejected" | "confirmed" | "success",
+): Promise<void> {
+  await sessionLock(async () => {
+    const key = receiptKey(demo);
+    const receipts = await pendingCharges(demo);
+    const entry = receipts.find(r => r.sentAt === receipt.sentAt && r.accountEuId === receipt.accountEuId);
+    if (!entry) throw new Error("Gönderim kaydı bulunamadı.");
+    const remaining = receipts.filter(r => r !== entry);
+    if (outcome === "rejected") {
+      await chrome.storage.local.set({ [key]: remaining });
+      return;
+    }
+    await chrome.storage.local.set({ [key]: receipts.map(r => r === entry ? { ...r, confirmed: true } : r) });
+    if (outcome === "confirmed") return;
+
+    const raw = await chrome.storage.local.get(SESSION_KEY);
+    const current = raw[SESSION_KEY] as SessionState | undefined;
+    if (!current || current.loadId !== loadId || current.source !== (demo ? "demo" : "live")) {
+      throw new Error("Sunucu onayladı. Oturum değişti, kayıt uzlaştırılmalı.");
+    }
+    const chargedIds = [...new Set([...current.chargedIds, ...entry.ids])];
+    await chrome.storage.local.set({ [SESSION_KEY]: { ...current, chargedIds }, [key]: remaining });
+  });
+}
+
+/** Complete local bookkeeping after the operator verified the server outcome.
+ * One storage write publishes the receipt removal, audit and session together.
+ * The caller holds the manual charge lock. No network operation occurs here.
+ */
+export async function reconcileReceipt(demo: boolean, receipt: PendingCharge, succeeded: boolean): Promise<SessionState> {
+  return sessionLock(async () => {
+    const [current, settings, receipts, audit] = await Promise.all([
+      loadSession(), loadSettings(), pendingCharges(demo), loadAudit(),
+    ]);
+    if (settings.demoMode !== demo || current.source !== (demo ? "demo" : "live")) throw new Error("Veri kaynağı değişti.");
+    const entry = receipts.find(r => r.sentAt === receipt.sentAt && r.accountEuId === receipt.accountEuId);
+    if (!entry || entry.phase === "queued" || (entry.confirmed && !succeeded)) throw new Error("Gönderim kaydı değişti.");
+    const next = succeeded ? { ...current, chargedIds: [...new Set([...current.chargedIds, ...entry.ids])] } : current;
+    const record: ChargeRecord = {
+      transactionId: entry.ids[0], transactionIds: entry.ids, accountEuId: entry.accountEuId,
+      accountName: current.customers.find(c => c.acntEuId === entry.accountEuId)?.name ?? null,
+      status: succeeded ? "success" : "error", resultCode: null,
+      resultDetails: succeeded ? "Yerel uzlaştırma: ücretlendirme teyit edildi." : "Yerel uzlaştırma: ücretlendirilmediği teyit edildi.",
+      sentAt: new Date().toISOString(),
+    };
+    await chrome.storage.local.set({
+      [SESSION_KEY]: next, [AUDIT_KEY]: [...audit, record].slice(-5000),
+      [receiptKey(demo)]: receipts.filter(r => r !== entry),
+    });
+    return next;
+  });
 }
 
 // --- Audit log -------------------------------------------------------------
 
 export async function appendAudit(rec: ChargeRecord): Promise<void> {
-  const raw = await chrome.storage.local.get(AUDIT_KEY);
-  const list: ChargeRecord[] = raw[AUDIT_KEY] ?? [];
-  list.push(rec);
-  const trimmed = list.length > 5000 ? list.slice(-5000) : list;
-  await chrome.storage.local.set({ [AUDIT_KEY]: trimmed });
+  await sessionLock(async () => {
+    const list = await loadAudit();
+    await chrome.storage.local.set({ [AUDIT_KEY]: [...list, rec].slice(-5000) });
+  });
 }
 
 export async function loadAudit(): Promise<ChargeRecord[]> {
@@ -134,7 +328,7 @@ export async function loadAudit(): Promise<ChargeRecord[]> {
 }
 
 export async function clearAudit(): Promise<void> {
-  await chrome.storage.local.remove(AUDIT_KEY);
+  await sessionLock(() => chrome.storage.local.remove(AUDIT_KEY));
 }
 
 // --- Keyword overrides ------------------------------------------------------

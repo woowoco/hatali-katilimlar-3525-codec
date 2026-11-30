@@ -95,10 +95,10 @@ beforeAll(async () => {
     },
   ];
   fixtures.items = [
-    makeItem(1, "IPTAL", ""),
-    makeItem(2, "IPTAL", ""),
-    makeItem(3, "ODEME", ""),
-    makeItem(4, "ODEME", ""),
+    makeItem(1, "IPTAL", "ACME-MOBILE"),
+    makeItem(2, "IPTAL", "ACME-MOBILE"),
+    makeItem(3, "ODEME", "FOO-BAR"),
+    makeItem(4, "ODEME", "FOO-BAR"),
     makeItem(5, "?", ""),
   ];
 
@@ -159,8 +159,8 @@ describe("end-to-end mock flow", () => {
         if (it.keyword1 === "IPTAL")
           return {
             transactionId: it.transactionId,
-            matchedField: "keyword1",
-            matchedValue: "IPTAL",
+            matchedField: "keyword2",
+            matchedValue: it.keyword2,
             keywordGroup: "iptal",
             suggestedAccountEuId: 1, // → customers[0].acntEuId (firmAcme)
             suggestedAccountName: customers[0].name,
@@ -170,8 +170,8 @@ describe("end-to-end mock flow", () => {
         if (it.keyword1 === "ODEME")
           return {
             transactionId: it.transactionId,
-            matchedField: "keyword1",
-            matchedValue: "ODEME",
+            matchedField: "keyword2",
+            matchedValue: it.keyword2,
             keywordGroup: "odeme",
             suggestedAccountEuId: 2, // → customers[1].acntEuId (firmFoo)
             suggestedAccountName: customers[1].name,
@@ -181,7 +181,7 @@ describe("end-to-end mock flow", () => {
         return {
           transactionId: it.transactionId,
           matchedField: "keyword1",
-          matchedValue: ".",
+          matchedValue: it.keyword1,
           keywordGroup: "unknown",
           suggestedAccountEuId: null,
           suggestedAccountName: null,

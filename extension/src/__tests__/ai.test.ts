@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   buildKeywordRows,
+  planHybrid,
   flattenSelection,
   flattenSelected,
   formatTxIdsForCopy,
@@ -36,6 +37,22 @@ function m(
     reasoning: "",
   };
 }
+
+describe("hybrid planning", () => {
+  it("sends only unresolved rows and keeps protected or conflicting results local", () => {
+    const items = [1, 2, 3, 4, 5].map(transactionId => ({ transactionId }) as UnmatchedItem);
+    const local = [
+      { ...m(1, "a", "uuid"), reviewStatus: "suggested" as const },
+      { ...m(2, "b", null), reviewStatus: "conflict" as const },
+      { ...m(3, "c", null), reviewStatus: "incomplete" as const },
+      { ...m(4, "d", null), reviewStatus: "incomplete" as const },
+    ];
+    const plan = planHybrid(items, local, new Set([4]));
+    expect(plan.retained.map(match => match.transactionId)).toEqual([1, 2, 4]);
+    expect(plan.remaining.map(item => item.transactionId)).toEqual([3, 5]);
+    expect(plan.initial).toHaveLength(5);
+  });
+});
 
 describe("SSE event parsing", () => {
   // We can't easily import the private parser; we test it through the

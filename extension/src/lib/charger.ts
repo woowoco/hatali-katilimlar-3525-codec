@@ -5,6 +5,7 @@ import type { ChargedResponse, ChargeRecord } from "../types.js";
 export interface ChargeOneResult {
   ok: boolean;
   record: ChargeRecord;
+  auditError?: string;
 }
 
 /**
@@ -79,7 +80,11 @@ export async function chargeOnce(
     sentAt,
   };
 
-  await appendAudit(record);
+  try {
+    await appendAudit(record);
+  } catch (err) {
+    return { ok, record, auditError: err instanceof Error ? err.message : String(err) };
+  }
 
   return { ok, record };
 }

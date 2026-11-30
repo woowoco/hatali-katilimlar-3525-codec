@@ -11,36 +11,40 @@
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-/**
- * Parse HAR JSON text and return the first `sessionid` request header
- * value found that looks like a UUID. Returns `undefined` if the file is
- * not a valid HAR or has no such header.
- *
- * The session id is read but never persisted; the caller decides where
- * it lands (here it goes into `chrome.storage.local` via `saveSettings`).
- */
-export function extractSessionFromHar(text: string): string | undefined {
+export type HarSessionResult =
+  | { status: "found"; sessionId: string }
+  | { status: "invalid-har" | "empty-har" | "missing-header" | "invalid-header" };
+
+export function inspectHarSession(text: string): HarSessionResult {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(text);
+    parsed = JSON.parse(text.replace(/^\uFEFF/, ""));
   } catch {
-    return undefined;
+    return { status: "invalid-har" };
   }
   const entries = (parsed as { log?: { entries?: unknown[] } })?.log?.entries;
-  if (!Array.isArray(entries)) return undefined;
+  if (!Array.isArray(entries)) return { status: "invalid-har" };
+  if (entries.length === 0) return { status: "empty-har" };
+  let foundHeader = false;
 
   for (const entry of entries) {
     const headers =
       (entry as { request?: { headers?: { name: string; value: string }[] } })
         ?.request?.headers;
     if (!Array.isArray(headers)) continue;
-    for (const h of headers) {
-      if (!h || typeof h.name !== "string") continue;
-      if (!/^sessionid$/i.test(h.name)) continue;
-      if (typeof h.value !== "string") continue;
-      const trimmed = h.value.trim();
-      if (UUID_RE.test(trimmed)) return trimmed;
+    for (const header of headers) {
+      if (typeof header?.name !== "string" || header.name.trim().toLowerCase() !== "sessionid") continue;
+      foundHeader = true;
+      if (typeof header.value !== "string") continue;
+      const sessionId = header.value.trim();
+      if (UUID_RE.test(sessionId)) return { status: "found", sessionId };
     }
   }
-  return undefined;
+  return { status: foundHeader ? "invalid-header" : "missing-header" };
+}
+
+/** Return the first valid sessionid in a captured request header. */
+export function extractSessionFromHar(text: string): string | undefined {
+  const result = inspectHarSession(text);
+  return result.status === "found" ? result.sessionId : undefined;
 }

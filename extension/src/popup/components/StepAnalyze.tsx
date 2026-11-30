@@ -11,13 +11,14 @@ import {
   Filter,
   Layers,
 } from "lucide-react";
-import { categorize, type CategorizeProgressInfo, applySubset, selectNewBatchMatches } from "../../lib/ai.js";
+import { coverAnalysis, planHybrid, categorize, type CategorizeProgressInfo, applySubset, selectNewBatchMatches } from "../../lib/ai.js";
 import {
   clusterByFingerprint,
   expandClusterMatches,
 } from "../../lib/clustering.js";
 import {
-  saveSession,
+  updateSession,
+  checkpointAnalysis,
   loadOverrides,
   subscribeStorageKey,
   OVERRIDES_KEY_V2,
@@ -94,6 +95,12 @@ export function StepAnalyze() {
 
   const abortRef = useRef<AbortController | null>(null);
 
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; abortRef.current?.abort(); };
+  }, []);
+
   const cancel = () => {
     abortRef.current?.abort();
   };
@@ -109,13 +116,6 @@ export function StepAnalyze() {
     const a = Math.max(0, Math.floor(Number(draftStart) || 0));
     const b = Math.max(a + 1, Math.floor(Number(draftEnd) || 0));
     return { mode: "range", start: a, end: b };
-  };
-
-  /** Apply current draft to the session (persists the user's choice). */
-  const applyDraft = async (next: ItemSubset) => {
-    const updated: SessionState = { ...session, subset: next };
-    setSession(updated);
-    await saveSession(updated);
   };
 
   // Load operator overrides + react to changes from any surface
@@ -145,29 +145,18 @@ export function StepAnalyze() {
     };
   }, []);
 
-  // Re-resolve `accountName → acntEuId` whenever either the override
-  // list or the customer list changes. Pure derivation — no extra IO.
-  const resolvedOverrides = useMemo(() => {
-    const norm = (s: string) => s.trim().toLowerCase();
-    const byName = new Map(
-      session.customers.map((c) => [norm(c.name), c.acntEuId]),
-    );
-    return overrides.map((o) => ({
-      ...o,
-      acntEuId: byName.get(norm(o.accountName)) ?? o.acntEuId ?? null,
-    }));
-  }, [overrides, session.customers]);
-
   /** Override rules that actually have a keyword list (skip empty rows). */
   const activeOverrides = useMemo(
     () =>
-      resolvedOverrides.filter(
+      overrides.filter(
         (o) => o.keywords.length > 0 && o.accountName.trim(),
       ),
-    [resolvedOverrides],
+    [overrides],
   );
 
-  const run = async () => {
+  const [modelBudget, setModelBudget] = useState(45);
+  const run = async (mode: "model" | "local" | "hybrid" | "retry" = "model") => {
+    if (abortRef.current) return;
     setError(null);
     setBusy(true);
     setStartedAt(Date.now());
@@ -184,7 +173,14 @@ export function StepAnalyze() {
       consecutiveTimeouts: 0,
     });
 
+    let latestProgress: CategorizeProgressInfo | undefined;
+    const batchStats = () => Object.values(latestProgress?.batchSummaries ?? {})
+      .map(({ matchesList: _matches, ...summary }) => summary)
+      .sort((a, b) => a.i - b.i);
     const controller = new AbortController();
+    let runSession: SessionState | undefined;
+    let expired = false;
+    const deadline = window.setTimeout(() => { expired = true; controller.abort(); }, modelBudget * 1000);
     abortRef.current = controller;
 
     // Hoisted so the catch-block partial-recovery path can reference
@@ -193,30 +189,57 @@ export function StepAnalyze() {
     // before this assignment, but the catch branch only fires after
     // the cluster guard ran, so by then itemsToSend is defined.
     let itemsToSend: UnmatchedItem[] = [];
+    let retained: ItemMatch[] = [];
+    const validated = (matches: ItemMatch[]) => matches.filter(m => m &&
+      (settings.demoMode || ["suggested", "unmatched", "conflict", "incomplete"].includes(m.reviewStatus ?? "")),
+    );
+    const complete = (matches: ItemMatch[]) => retained.concat(coverAnalysis(itemsToSend, validated(matches)));
+    runningMatchesRef.current = [];
 
     try {
       // Apply the user's subset choice right before sending. Persist
       // the draft so re-opens remember the selection.
       const chosen = buildSubset();
-      await applyDraft(chosen);
+      if (!session.loadId || session.source !== (settings.demoMode ? "demo" : "live")) {
+        throw new Error("Bu modda analize başlamak için verileri yeniden çekin.");
+      }
       itemsToSend = applySubset(session.items, chosen);
+      if (mode === "retry") {
+        const retryIds = new Set((session.matches ?? []).filter(m => m && m.reviewStatus === "incomplete" &&
+          !session.txFirmOverrides[m.transactionId]).map(m => m.transactionId));
+        itemsToSend = itemsToSend.filter(i => retryIds.has(i.transactionId));
+        const selectedIds = new Set(itemsToSend.map(i => i.transactionId));
+        retained = (session.matches ?? []).filter(m => m && !selectedIds.has(m.transactionId));
+      }
       if (itemsToSend.length === 0) {
         throw new Error("Subset boş — aralığı kontrol et (örn. 'İlk 600')");
       }
 
+      const pinned = { ...session.txFirmOverrides };
+      for (const match of session.matches ?? []) {
+        if (!match || !match.suggestedAccountEuId) continue;
+        const groupEdit = session.firmOverrides[match.keywordGroup];
+        if (groupEdit && !pinned[match.transactionId]) pinned[match.transactionId] = groupEdit;
+      }
+      runSession = await updateSession(session, {
+        txFirmOverrides: pinned, firmOverrides: {},
+        subset: chosen, analysisId: crypto.randomUUID(),
+        matches: complete([]), lastBatches: [], lastItemsCount: itemsToSend.length + (mode === "hybrid" ? retained.length : 0),
+      });
+      setSession(runSession);
       // Opt-in fingerprint clustering: when `clusteringEnabled` is on,
       // collapse identical (kw1, kw2, msgContent) items into one
       // representative before sending. The LLM verdict is replicated
       // back to every cluster member via `expandClusterMatches`. Off
       // (default) keeps the legacy per-item path verbatim.
-      const clusteringOn = settings.clusteringEnabled === true;
+      const clusteringOn = mode === "local" || mode === "hybrid" || settings.clusteringEnabled === true;
       let llmItems: UnmatchedItem[];
       let expand: (matches: ItemMatch[]) => ItemMatch[];
-      let clusterMapForGuard: Map<number, number[]> | null = null;
+
       if (clusteringOn) {
         const { representatives, clusterMap } = clusterByFingerprint(itemsToSend);
         llmItems = representatives;
-        clusterMapForGuard = clusterMap;
+
         expand = (matches) => expandClusterMatches(matches, clusterMap);
       } else {
         llmItems = itemsToSend;
@@ -239,19 +262,14 @@ export function StepAnalyze() {
           clearTimeout(saveDebounceRef.current);
           saveDebounceRef.current = null;
         }
-        const matches = runningMatchesRef.current;
         try {
-          await saveSession({
-            ...session,
-            matches,
-            model: settings.model,
-            lastBatches: progress
-              ? Object.values(progress.batchSummaries).sort((a, b) => a.i - b.i)
-              : [],
-            lastItemsCount: itemsToSend.length,
+          await checkpointAnalysis(runSession!, retained.concat(validated(runningMatchesRef.current)), {
+            model: mode === "local" ? "yerel" : settings.model,
+            lastBatches: batchStats(),
+            lastItemsCount: itemsToSend.length + (mode === "hybrid" ? retained.length : 0),
           });
         } catch (err) {
-          console.error("[analyze] incremental saveSession failed:", err);
+          console.error("[analyze] checkpoint failed:", err);
         }
       };
       const debouncedSave = () => {
@@ -261,13 +279,39 @@ export function StepAnalyze() {
         }, 250);
       };
 
+      const rules = await loadOverrides();
+      if (mode === "hybrid") {
+        const local = await categorize(settings.proxyUrl, settings.model, llmItems, session.customers, rules,
+          undefined, { signal: controller.signal, demoMode: settings.demoMode, localOnly: true });
+        const localMatches = validated(expand(local.matches.filter(Boolean)));
+        const protectedIds = new Set([...Object.keys(pinned).map(Number), ...session.chargedIds, ...session.ignoredIds]);
+        const plan = planHybrid(itemsToSend, localMatches, protectedIds);
+        retained = plan.retained;
+        await checkpointAnalysis(runSession, plan.initial, {
+          model: "yerel + " + settings.model, lastBatches: [], lastItemsCount: itemsToSend.length,
+        });
+        itemsToSend = plan.remaining;
+        // An exact duplicate of a protected row can still be analyzed for its unprotected members.
+        const { representatives, clusterMap } = clusterByFingerprint(itemsToSend);
+        llmItems = representatives;
+        expand = matches => expandClusterMatches(matches, clusterMap);
+        if (!llmItems.length) {
+          setSession(await updateSession(runSession, { matches: plan.initial, model: "yerel", lastBatches: [], lastItemsCount: plan.initial.length }));
+          toast.push(plan.initial.length + " kayıt yerelde işlendi.", "success");
+          if (mounted.current) navigate("/review");
+          return;
+        }
+        toast.push(retained.length + " kayıt yerelde ayrıldı. Modele " + llmItems.length + " temsilci gönderiliyor.", "info");
+      }
+
       const result = await categorize(
         settings.proxyUrl,
         settings.model,
         llmItems,
         session.customers,
-        activeOverrides,
+        rules,
         (info) => {
+          latestProgress = info;
           setProgress(info);
           setLastEventAt(Date.now());
           setStallWarning(false);
@@ -305,42 +349,24 @@ export function StepAnalyze() {
           signal: controller.signal,
           demoMode: settings.demoMode,
           reasoningEffort: settings.modelReasoningEffort,
+          localOnly: mode === "local",
         },
       );
 
-      const finalMatches = expand(result.matches);
+      const finalMatches = complete(expand(result.matches.filter(Boolean)));
 
-      // Defense-in-depth: if clustering is on, every original txId in
-      // `itemsToSend` must appear exactly once in `finalMatches`. The
-      // LLM already returns one match per representative and expansion
-      // is lossless by construction — this catches any future drift.
-      if (clusteringOn && clusterMapForGuard) {
-        const originalIds = new Set(itemsToSend.map((it) => it.transactionId));
-        const missing = [...originalIds].filter(
-          (id) => !finalMatches.some((m) => m.transactionId === id),
-        );
-        if (missing.length > 0) {
-          throw new Error(
-            `cluster expansion missed ${missing.length} txIds (örn. ${missing.slice(0, 5).join(", ")})`,
-          );
-        }
-      }
-
-      const batchList = progress
-        ? Object.values(progress.batchSummaries).sort((a, b) => a.i - b.i)
-        : [];
+      const batchList = batchStats();
       // The streaming accumulator may have drifted from the canonical
       // finalMatches if the proxy re-emitted a batch via repair. Sync
       // the ref to the authoritative result and flush the pending save.
       runningMatchesRef.current = finalMatches;
-      const next: SessionState = {
-        ...session,
+      if (saveDebounceRef.current) clearTimeout(saveDebounceRef.current);
+      const next = await updateSession(runSession, {
         matches: finalMatches,
-        model: result.model,
+        model: mode === "hybrid" ? "yerel + " + result.model : result.model,
         lastBatches: batchList,
-        lastItemsCount: result.items ?? itemsToSend.length,
-      };
-      await saveSession(next);
+        lastItemsCount: itemsToSend.length + (mode === "hybrid" ? retained.length : 0),
+      });
       setSession(next);
       if (saveDebounceRef.current) {
         clearTimeout(saveDebounceRef.current);
@@ -360,13 +386,13 @@ export function StepAnalyze() {
         );
       } else {
         toast.push(
-          `${finalMatches.length} eşleşme bulundu (${result.batches} batch${
+          `${finalMatches.length} işlem incelendi (${result.batches} batch${
             clusteringOn ? `, clustering açık: ${llmItems.length} temsilci` : ""
           })`,
           "success",
         );
       }
-      navigate("/review");
+      if (mounted.current) navigate("/review");
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       const aborted =
@@ -381,30 +407,29 @@ export function StepAnalyze() {
       // reached the review screen. This path is the safety net that
       // catches every reason categorize() can throw.
       const partialMatches = runningMatchesRef.current;
-      if (partialMatches.length > 0) {
+      if (itemsToSend.length > 0 && runSession) {
         // Cancel any pending debounced save — we're about to write the
         // canonical state directly, no point letting the timer race us.
         if (saveDebounceRef.current) {
           clearTimeout(saveDebounceRef.current);
           saveDebounceRef.current = null;
         }
-        const batchList = progress
-          ? Object.values(progress.batchSummaries).sort((a, b) => a.i - b.i)
-          : [];
-        const next: SessionState = {
-          ...session,
-          matches: partialMatches,
-          model: settings.model,
+        const batchList = batchStats();
+        const changes = {
+          matches: complete(partialMatches),
+          model: mode === "local" ? "yerel" : settings.model,
           lastBatches: batchList,
-          lastItemsCount: itemsToSend.length,
+          lastItemsCount: itemsToSend.length + (mode === "hybrid" ? retained.length : 0),
         };
         try {
-          await saveSession(next);
+          setSession(await updateSession(runSession, changes));
         } catch (saveErr) {
-          console.error("[analyze] partial saveSession failed:", saveErr);
+          setError(String(saveErr));
+          return;
         }
-        setSession(next);
-        if (aborted) {
+        if (expired) {
+          toast.push(modelBudget + " saniyelik süre doldu. Tamamlanan sonuçlar korundu.", "info");
+        } else if (aborted) {
           toast.push(
             `İptal edildi ama ${partialMatches.length} eşleşme kurtarıldı.`,
             "info",
@@ -421,7 +446,7 @@ export function StepAnalyze() {
         if (!aborted) setError(msg);
         // Reset running accumulator so a re-run starts clean.
         runningMatchesRef.current = [];
-        navigate("/review");
+        if (mounted.current) navigate("/review");
         return;
       }
 
@@ -436,6 +461,7 @@ export function StepAnalyze() {
         toast.push(`AI çalıştırma başarısız: ${msg}`, "error");
       }
     } finally {
+      window.clearTimeout(deadline);
       setBusy(false);
       setStartedAt(null);
       setBatchStartedAt(null);
@@ -497,7 +523,7 @@ export function StepAnalyze() {
 
   const progressLabel = progress
     ? progress.batchesTotal
-      ? `Batch ${(progress.batchIndex ?? -0) + 2}/${progress.batchesTotal}`
+      ? `Batch ${(progress.batchIndex ?? 0) + 1}/${progress.batchesTotal}`
       : "AI proxy'ye bağlanılıyor…"
     : "";
 
@@ -769,7 +795,7 @@ export function StepAnalyze() {
       {!busy && activeOverrides.length > 0 && (
         <div className="override-summary">
           <strong>{activeOverrides.length}</strong> override kuralı
-          yüklü — model bunlara <em>her zaman</em> uyacak:
+          yüklü. Çakışmalar manuel incelemeye ayrılır.
           <ul>
             {activeOverrides.slice(0, 5).map((o) => (
               <li key={o.id}>
@@ -797,14 +823,23 @@ export function StepAnalyze() {
       <div className="row">
         <button
           className="primary"
-          onClick={run}
+          onClick={() => void run()}
           disabled={busy || session.items.length === 0}
         >
           <Sparkles size={12} />
-          {session.matches ? "Yeniden eşleştir" : "AI'ı çalıştır"}
+          {session.matches ? "Modelle yeniden incele" : "Modelle incele"}
         </button>
       </div>
 
+      <div className="row">
+        <button disabled={busy || !session.items.length} onClick={() => void run("local")}>Hızlı yerel inceleme</button>
+        <button disabled={busy || !session.items.length} onClick={() => void run("hybrid")}>Yerel + yapay zekâ</button>
+        <label>Model süre sınırı <select value={modelBudget} disabled={busy} onChange={event => setModelBudget(Number(event.target.value))}>
+          <option value={45}>45 saniye</option><option value={180}>3 dakika</option><option value={600}>10 dakika</option>
+        </select></label>
+        {session.matches?.some(m => m?.reviewStatus === "incomplete") &&
+          <button disabled={busy} onClick={() => void run("retry")}>Eksikleri modelle incele</button>}
+      </div>
       {liveRows.length > 0 && (
         <div className="batch-list">
           <div className="batch-list__head">

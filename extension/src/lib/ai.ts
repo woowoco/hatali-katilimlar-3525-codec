@@ -76,6 +76,7 @@ export async function categorize(
     signal?: AbortSignal;
     demoMode?: boolean;
     reasoningEffort?: string;
+    localOnly?: boolean;
   } = {},
 ): Promise<CategorizeResponse> {
   // Demo mode short-circuits the SSE stream — emits one batch-done then
@@ -93,18 +94,20 @@ export async function categorize(
       consecutiveTimeouts: 0,
     });
     await sleep(50);
+    const selectedIds = new Set(items.map(i => i.transactionId));
+    const demoMatches = DEMO_CATEGORIZE_RESPONSE.matches.filter(m => selectedIds.has(m.transactionId));
     onProgress?.({
       batchIndex: 0,
       batchesTotal: 1,
-      accumulatedMatches: DEMO_CATEGORIZE_RESPONSE.matches.length,
+      accumulatedMatches: demoMatches.length,
       currentBatchSize: items.length,
       batchSummaries: {
         0: {
           i: 0,
           size: items.length,
-          matches: DEMO_CATEGORIZE_RESPONSE.matches.length,
-          accumulated: DEMO_CATEGORIZE_RESPONSE.matches.length,
-          matchesList: DEMO_CATEGORIZE_RESPONSE.matches,
+          matches: demoMatches.length,
+          accumulated: demoMatches.length,
+          matchesList: demoMatches,
         },
       },
       finishedBatches: [0],
@@ -112,7 +115,7 @@ export async function categorize(
       currentTimeoutMs: 90_000,
       consecutiveTimeouts: 0,
     });
-    return DEMO_CATEGORIZE_RESPONSE;
+    return { ...DEMO_CATEGORIZE_RESPONSE, matches: demoMatches, items: items.length };
   }
 
   // Default stall ceiling — large enough that a 752-item run with the
@@ -125,10 +128,10 @@ export async function categorize(
 
   let res: Response;
   try {
-    res = await fetch(`${proxyUrl}/categorize`, {
+    res = await fetch(`${proxyUrl}/${opts.localOnly ? "categorize/local" : "categorize"}`, {
       method: "POST",
       headers: { "content-type": "application/json", accept: "text/event-stream" },
-      body: JSON.stringify({ items, customers, model, overrides, reasoningEffort: opts.reasoningEffort }),
+      body: JSON.stringify({ protocolVersion: 2, items: items.map(({ transactionId, keyword1, keyword2, msgContent }) => ({ transactionId, keyword1, keyword2, msgContent })), customers, model, overrides, reasoningEffort: opts.reasoningEffort }),
       signal: opts.signal,
     });
   } catch (err) {
@@ -300,22 +303,26 @@ export async function categorize(
     opts.signal?.addEventListener("abort", abortHandler);
   });
 
-  const stallGuard = (async () => {
-    while (true) {
-      const remaining = Math.max(50, stallDeadline - Date.now());
-      await sleep(remaining);
-      if (Date.now() >= stallDeadline) {
-        throw new Error(
-          `proxy /categorize: no data for ${Math.round(stallTimeoutMs / 1000)}s (stalled)`,
-        );
+  let stallTimer: ReturnType<typeof setTimeout> | undefined;
+  const stallGuard = new Promise<never>((_, reject) => {
+    const check = () => {
+      const remaining = stallDeadline - Date.now();
+      if (remaining <= 0) {
+        reject(new Error("proxy /categorize: stream stalled"));
+      } else {
+        stallTimer = setTimeout(check, remaining);
       }
-      // Deadline got bumped during the sleep — loop again with the new remaining.
-    }
-  })();
+    };
+    check();
+  });
 
   try {
     await Promise.race([pump(), stallGuard, aborted]);
+  } catch (err) {
+    void reader.cancel().catch(() => undefined);
+    throw err;
   } finally {
+    clearTimeout(stallTimer);
     if (abortHandler) opts.signal?.removeEventListener("abort", abortHandler);
   }
 
@@ -466,6 +473,7 @@ export function selectNewBatchMatches(
 }
 
 export interface BuildKeywordRowsOptions {
+  txFirmOverrides?: Record<number, Firm>;
   /**
    * Operator-applied per-row firm overrides (the same map stored on the
    * session). When present, the row's `firmGroupKey` reflects the
@@ -498,6 +506,27 @@ const EMPTY_SET: ReadonlySet<number> = new Set<number>();
  * row's match count identically so the same `if (ms.length === 0) continue`
  * rule applies for either cause.
  */
+export function needsReview(match: ItemMatch): boolean {
+  return match.reviewStatus === "incomplete" || match.reviewStatus === "conflict" ||
+    (!match.reviewStatus && match.reasoning?.startsWith("synthetic:"));
+}
+
+export function planHybrid(items: UnmatchedItem[], local: ItemMatch[], protectedIds: ReadonlySet<number>) {
+  const initial = coverAnalysis(items, local);
+  const retained = initial.filter(match => match.reviewStatus !== "incomplete" || protectedIds.has(match.transactionId));
+  const retainedIds = new Set(retained.map(match => match.transactionId));
+  return { initial, retained, remaining: items.filter(item => !retainedIds.has(item.transactionId)) };
+}
+
+export function coverAnalysis(items: UnmatchedItem[], matches: ItemMatch[]): ItemMatch[] {
+  const byId = new Map(matches.filter(Boolean).map(m => [m.transactionId, m]));
+  return items.map(({ transactionId }) => byId.get(transactionId) ?? {
+    transactionId, reviewStatus: "incomplete", matchedField: "keyword1", matchedValue: "",
+    keywordGroup: "unknown", suggestedAccountEuId: null, suggestedAccountName: null,
+    confidence: "low", reasoning: "Bu işlem için analiz sonucu alınamadı.",
+  });
+}
+
 export function buildKeywordRows(
   matches: ItemMatch[],
   chargedIds: ReadonlySet<number>,
@@ -514,7 +543,7 @@ export function buildKeywordRows(
     // CategorizeResponse. We never get a chance to retry those
     // transactions here — the operator must click "Tekrar dene" on the
     // Analyze step. Skip the slot so the rest of the table stays usable.
-    if (m == null) continue;
+    if (m == null || (needsReview(m) && !opts.txFirmOverrides?.[m.transactionId])) continue;
     if (chargedIds.has(m.transactionId)) continue; // greyed out — already charged
     if (ignoredIds.has(m.transactionId)) continue; // operator removed it from the table
     if (m.suggestedAccountEuId === null) {
@@ -781,6 +810,7 @@ export function resolveFirmForTx(
   row: KeywordRow,
   firmOverrides: Record<string, Firm> | undefined,
   txFirmOverrides: Record<number, Firm> | undefined,
+  match?: ItemMatch,
 ): Firm {
   const txOv = txFirmOverrides?.[txId];
   if (txOv) {
@@ -789,6 +819,14 @@ export function resolveFirmForTx(
   }
   // delegate to the existing helper so all the previously-tested sanitization
   // paths (string "null", null suggestion, override sanitization) still apply.
+  if (row.group !== "__codec_fallback__" && !sanitizeAccountEuId(firmOverrides?.[row.group]?.accountEuId)) {
+    const own = match ?? row.matches.find(m => m.transactionId === txId);
+    const ownId = sanitizeAccountEuId(own?.suggestedAccountEuId);
+    if (ownId && own) {
+      const name = own.suggestedAccountName ?? (ownId === row.suggestedAccountEuId ? row.suggestedAccountName : null);
+      return { accountEuId: ownId, accountName: name };
+    }
+  }
   return resolveFirm(row, firmOverrides);
 }
 
@@ -823,7 +861,7 @@ export function groupByFirm(
   for (const row of rows) {
     for (const match of row.matches) {
       const txId = match.transactionId;
-      const firm = resolveFirmForTx(txId, row, firmOverrides, txFirmOverrides);
+      const firm = resolveFirmForTx(txId, row, firmOverrides, txFirmOverrides, match);
       const key = firm.accountEuId;
       const source: FirmSectionItem["source"] =
         txFirmOverrides?.[txId]?.accountEuId === firm.accountEuId

@@ -2,11 +2,14 @@ import { beforeEach, describe, expect, it } from "vitest";
 import {
   appendAudit,
   clearAudit,
+  checkpointAnalysis,
   clearSession,
   EMPTY_SESSION,
   loadAudit,
   loadSession,
   loadSettings,
+  publishFetch,
+  updateSession,
   saveSession,
   saveSettings,
 } from "../lib/store.js";
@@ -50,6 +53,39 @@ describe("extension storage", () => {
     expect(re.customers[0].acntEuId).toBe("a-uuid");
     expect(re.chargedIds).toEqual([1, 2, 3]);
     expect(re.firmOverrides.iptal.accountEuId).toBe("a-uuid");
+  });
+
+  it("rehydrates completed analysis without rewriting the session and discards obsolete checkpoints", async () => {
+    const job = { ...EMPTY_SESSION, loadId: "data", analysisId: "job", matches: [
+      { transactionId: 1, reviewStatus: "incomplete" as const, matchedField: "keyword1" as const,
+        matchedValue: "", suggestedAccountEuId: null, suggestedAccountName: null,
+        keywordGroup: "unknown", confidence: "low" as const, reasoning: "" },
+    ] };
+    await saveSession(job);
+    const done = { ...job.matches[0], reviewStatus: "suggested" as const, suggestedAccountEuId: "a" };
+    await checkpointAnalysis(job, [done], { model: "local", lastItemsCount: 1 });
+    const raw = await chrome.storage.local.get("session.v1");
+    expect(raw["session.v1"].matches).toEqual(job.matches);
+    expect((await loadSession()).matches).toEqual([done]);
+    const final = await updateSession(job, { matches: job.matches });
+    expect((await loadSession()).matches).toEqual(final.matches);
+    await expect(checkpointAnalysis(job, [done], { model: "local" })).rejects.toThrow();
+    await updateSession(final, { analysisId: "next" });
+    await expect(checkpointAnalysis(job, [done], { model: "local" })).rejects.toThrow();
+    await clearSession();
+    expect(await loadSession()).toEqual(EMPTY_SESSION);
+  });
+
+  it("preserves same-source edits and refuses stale analysis writes", async () => {
+    const firm = { accountEuId: "firm", accountName: "Firm" };
+    const first = { ...EMPTY_SESSION, loadId: "old", source: "live" as const,
+      items: [{ transactionId: 1, id: "1" } as never], txFirmOverrides: { 1: firm } };
+    await saveSession(first);
+    const second = await publishFetch({ ...first, loadId: "new", txFirmOverrides: {} });
+    expect(second.txFirmOverrides[1]).toEqual(firm);
+    await expect(updateSession(first, { matches: [] })).rejects.toThrow();
+    const demo = await publishFetch({ ...second, source: "demo", loadId: "demo", txFirmOverrides: {} });
+    expect(demo.txFirmOverrides).toEqual({});
   });
 
   it("clearSession clears only the session key, not settings or audit", async () => {

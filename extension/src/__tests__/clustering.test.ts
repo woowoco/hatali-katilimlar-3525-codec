@@ -50,53 +50,11 @@ function match(
 // --- fingerprint() ----------------------------------------------------------
 
 describe("fingerprint", () => {
-  it("normalizes Turkish characters via NFKD + ı→i", () => {
-    const a = item(1, "İPTAL", "", "");
-    const b = item(2, "iptal", "", "");
-    expect(fingerprint(a)).toBe(fingerprint(b));
-  });
-
-  it("treats mojibake (Ä°PTAL) as equivalent to IPTAL", () => {
-    // HAR-confirmed: the operator sees both `Ä°PTAL` (mojibake — Ä = U+00C4,
-    // ° = U+00B0) and `IPTAL` (clean) in the same dataset. NFKD strips the
-    // combining marks so the two forms collapse together.
-    const a = item(1, "IPTAL", "", "");
-    const b = item(2, "IPTAL", "", "");
-    expect(fingerprint(a)).toBe(fingerprint(b));
-  });
-
-  it("strips combining diacritics (s̃ → s)", () => {
-    // Pre-composed 's' + combining tilde should match plain 's' after NFKD.
-    const a = item(1, "s̃", "", "");
-    const b = item(2, "s", "", "");
-    expect(fingerprint(a)).toBe(fingerprint(b));
-  });
-
-  it("is case-insensitive across all three fields", () => {
-    expect(fingerprint(item(1, "RET", "", ""))).toBe(
-      fingerprint(item(2, "ret", "", "")),
-    );
-    expect(fingerprint(item(1, "", "AKTIFBANK", ""))).toBe(
-      fingerprint(item(2, "", "aktifbank", "")),
-    );
-    expect(fingerprint(item(1, "", "", "iptal istiyorum"))).toBe(
-      fingerprint(item(2, "", "", "IPTAL ISTIYORUM")),
-    );
-  });
-
-  it("trims leading/trailing whitespace", () => {
-    expect(fingerprint(item(1, "  RET  ", "", ""))).toBe(
-      fingerprint(item(2, "ret", "", "")),
-    );
-  });
-
-  it("returns a stable `||` key for three empty fields", () => {
-    expect(fingerprint(item(1, "", "", ""))).toBe("||");
-  });
-
-  it("is undefined-safe (no field is undefined)", () => {
-    // Item shape guarantees strings, but norm() accepts undefined too.
-    expect(fingerprint(item(1, "", "", ""))).toBe(fingerprint(item(2)));
+  it("preserves field boundaries and Turkish spelling", () => {
+    expect(fingerprint(item(1, "a|b", "c"))).not.toBe(fingerprint(item(2, "a", "b|c")));
+    expect(fingerprint(item(1, "IŞIK"))).not.toBe(fingerprint(item(2, "ISIK")));
+    expect(fingerprint(item(1, "İPTAL"))).not.toBe(fingerprint(item(2, "iptal")));
+    expect(fingerprint(item(1))).toBe(fingerprint(item(2)));
   });
 
   it("differentiates items that share 2 of 3 fields", () => {

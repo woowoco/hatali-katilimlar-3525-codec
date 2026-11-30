@@ -14,7 +14,7 @@ import {
 } from "lucide-react";
 import { fetchModels } from "../../lib/ai.js";
 import { DEMO_FIXTURE } from "../../lib/api-mock.js";
-import { extractSessionFromHar } from "../../lib/har.js";
+import { inspectHarSession } from "../../lib/har.js";
 import { discoverSession } from "../../lib/session.js";
 import {
   clearAudit,
@@ -143,21 +143,20 @@ export function StepSettings() {
     setDiscoverStatus({ state: "running", message: "HAR dosyası okunuyor…" });
     try {
       const text = await file.text();
-      const candidate = extractSessionFromHar(text);
-      if (!candidate) {
-        setDiscoverStatus({
-          state: "fail",
-          message:
-            "HAR içinde sessionid başlığı bulunamadı. Dosya admin-panel trafiğini içermiyor olabilir.",
-        });
-        toast.push("HAR içinde sessionid yok", "error");
+      const imported = inspectHarSession(text);
+      if (imported.status !== "found") {
+        const messages = {
+          "invalid-har": "Dosya geçerli bir HAR kaydı olarak okunamadı.",
+          "empty-har": "HAR dosyasında hiç ağ isteği yok. Network açıkken panelde listeyi yeniden yükleyip HAR'ı tekrar dışa aktar.",
+          "missing-header": "HAR isteklerinde sessionid başlığı yok. Paneldeki bir veri isteğinin Request Headers alanını kontrol et.",
+          "invalid-header": "HAR'da sessionid başlığı var, ancak değeri bir UUID olarak okunamadı.",
+        };
+        setDiscoverStatus({ state: "fail", message: messages[imported.status] });
+        toast.push("HAR'dan oturum alınamadı", "error");
         return;
       }
-      setSettings({ ...settings, sessionId: candidate });
-      setDiscoverStatus({
-        state: "ok",
-        message: `HAR'dan alındı (${candidate.slice(0, 8)}…)`,
-      });
+      setSettings({ ...settings, sessionId: imported.sessionId });
+      setDiscoverStatus({ state: "ok", message: "Oturum HAR'dan alındı." });
       toast.push("Session HAR'dan alındı", "success");
     } catch (err) {
       setDiscoverStatus({
@@ -183,6 +182,8 @@ export function StepSettings() {
    */
   const handleLoadDemoData = async () => {
     const next: SessionState = {
+      loadId: crypto.randomUUID(),
+      source: "demo",
       customers: DEMO_FIXTURE.customers,
       items: DEMO_FIXTURE.items,
       matches: DEMO_FIXTURE.matches,

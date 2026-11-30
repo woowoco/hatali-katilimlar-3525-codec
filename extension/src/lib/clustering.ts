@@ -4,44 +4,9 @@
 
 import type { ItemMatch, UnmatchedItem } from "../types.js";
 
-/**
- * Turkish-fold + trim. Mirrors the approach used by `normalizeGroup` in
- * `ai-proxy/src/prompts.ts` so the extension and the proxy agree on what
- * "same fingerprint" means. Sharing this function across the workspace
- * boundary would require a new cross-build util module — out of scope;
- * if the rules diverge in the future, run regression tests in BOTH.
- *
- *   "İPTAL"      → "iptal"
- *   "IPTAL"      → "iptal"   (matches İPTAL — handles mojibake)
- *   "  Evet  "   → "evet"
- *   "ODEME ÖDEME"→ "odeme odeme"  (whitespace preserved inside; trim at edges)
- *   undefined    → ""
- */
-function norm(s: string | undefined): string {
-  return (s ?? "")
-    .normalize("NFKD")
-    .replace(/[̀-ͯ]/g, "")
-    .toLowerCase()
-    .replace(/ı/g, "i")
-    .trim();
-}
-
-/**
- * Stable fingerprint from the three text fields the operator wants evaluated
- * for grouping. Only items whose normalized (kw1, kw2, msgContent) triple is
- * character-identical collapse into the same cluster.
- *
- * msgContent is included because the operator explicitly required (2026-08-27)
- * that "kw + msgContent" fields both be evaluated — different bodies MUST
- * NOT be grouped together even if kw1/kw2 match. The trade-off: items with
- * non-empty msgContent are usually unique and stay singleton (no LLM win),
- * but the grouping is provably safe.
- *
- * Returns the literal string used as the Map key — `||` for three empty
- * fields, never undefined.
- */
+/** Only identical decision inputs can share a classification and its literal evidence. */
 export function fingerprint(item: UnmatchedItem): string {
-  return `${norm(item.keyword1)}|${norm(item.keyword2)}|${norm(item.msgContent)}`;
+  return JSON.stringify([item.keyword1, item.keyword2, item.msgContent]);
 }
 
 export interface ClusterResult {

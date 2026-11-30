@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
+  classifyLocally,
+  lookupFirmEvidence,
+  planBatches,
+  scopeCandidates,
   buildSystemPrompt,
   buildUserPrompt,
   chunkItems,
@@ -455,5 +459,85 @@ describe("validateMatches", () => {
     ];
     const { cleaned } = validateMatches(raw, items);
     expect(cleaned[0].suggestedAccountName).toBeNull();
+  });
+});
+describe("catalog evidence and local routing", () => {
+  const catalog = [
+    { name: "Ada", acntEuId: "a" }, { name: "Bora", acntEuId: "b" },
+  ];
+  it("packs strong candidates into their own batches without adding requests", () => {
+    const items = Array.from({ length: 100 }, (_, index) =>
+      makeItem(index + 1, index % 2 === 0 ? "EVET" : "Bora"));
+    const batches = planBatches(items, catalog, []);
+    expect(batches.map(batch => batch.length)).toEqual([50, 50]);
+    expect(batches[0].every(item => item.keyword1 === "Bora")).toBe(true);
+    expect(new Set(batches.flat().map(item => item.transactionId)).size).toBe(items.length);
+  });
+
+  it("keeps catalog indices stable and falls back for evidence-poor records", () => {
+    const known = makeItem(1, "", "Bora");
+    const unknown = makeItem(2, "EVET");
+    const narrow = scopeCandidates([known], catalog, []);
+    expect(buildUserPrompt(catalog, [known], [], narrow)).toContain("2. name=Bora");
+    expect(buildUserPrompt(catalog, [known], [], narrow)).not.toContain("1. name=Ada");
+    const mixed = scopeCandidates([known, unknown], catalog, []);
+    expect(buildUserPrompt(catalog, [known, unknown], [], mixed)).toContain("1. name=Ada");
+    expect(lookupFirmEvidence({ transactionIds: [1] }, [known], catalog, [])).toMatchObject([
+      { transactionId: 1, hits: [{ candidate: 2, field: "keyword2" }] },
+    ]);
+    expect(lookupFirmEvidence({ transactionIds: [2] }, [known], catalog, [])).toHaveProperty("error");
+  });
+
+  it("uses a split cancellation code only when both keywords identify a catalog account", () => {
+    const bank = { name: "ONIPTAL ---- Opt-out account", acntEuId: "bank" };
+    const duplicate = { name: "ONIPTAL ---- Alternate format", acntEuId: "bank" };
+    const items = [makeItem(1, "0N", "iptal"), makeItem(2, "0N", "İPTAL"), makeItem(3, "0N", "İPTA"),
+      makeItem(4, "0N"), makeItem(5, "XX", "İPTA"), makeItem(6, "0N", "EVET")];
+    const results = classifyLocally(items, [bank, duplicate], []);
+    expect(results.map(m => m.reviewStatus)).toEqual([
+      "suggested", "suggested", "suggested", "incomplete", "incomplete", "incomplete",
+    ]);
+    expect(results.slice(0, 3).every(m => m.suggestedAccountEuId === "bank")).toBe(true);
+    expect(classifyLocally([items[0]], [bank, { ...duplicate, acntEuId: "other" }], [])[0].reviewStatus).toBe("conflict");
+  });
+
+  it("allows model confirmation of uniquely joined words while local remains pending", () => {
+    const catalog = [{ name: "Bora Kargo", acntEuId: "b" }];
+    const items = [makeItem(1, "EVET", "BORAKARGO")];
+    expect(classifyLocally(items, catalog, [])[0].reviewStatus).toBe("incomplete");
+    const answer = { transactionId: 1, matchedField: "keyword2", matchedValue: "BORAKARGO",
+      suggestedAccountEuId: 1, keywordGroup: "bora", confidence: "medium" };
+    expect(validateMatches([answer], items, catalog).cleaned[0]).toMatchObject({
+      reviewStatus: "suggested", suggestedAccountEuId: "b",
+    });
+  });
+
+  it("matches an unambiguous folded alias without overriding a Turkish spelling collision", () => {
+    const accented = [{ name: "Işık Kargo", acntEuId: "a" }];
+    expect(classifyLocally([makeItem(1, "ISIK KARGO")], accented, [])[0]).toMatchObject({
+      reviewStatus: "suggested", suggestedAccountEuId: "a",
+    });
+    const catalog = [...accented, { name: "İsik Kargo", acntEuId: "b" }];
+    expect(classifyLocally([makeItem(2, "Işık Kargo")], catalog, [])[0].suggestedAccountEuId).toBe("a");
+    expect(classifyLocally([makeItem(3, "ISIK KARGO")], catalog, [])[0].reviewStatus).toBe("conflict");
+  });
+
+  it("isolates conflicts, generic-only inputs and stale rules", () => {
+    const result = classifyLocally([
+      makeItem(1, "EVET", "Ada"), makeItem(2, "Ada", "", "Bora"), makeItem(3, "EVET"),
+    ], catalog, []);
+    expect(result.map(m => m.reviewStatus)).toEqual(["suggested", "conflict", "incomplete"]);
+    const stale = { id: "r", accountName: "Ada", acntEuId: "old", keywords: ["Bora"] };
+    expect(classifyLocally([makeItem(4, "Bora")], catalog, [stale])[0].reviewStatus).toBe("incomplete");
+  });
+  it("rejects valid but unsupported firm IDs, invented quotes and malformed indices", () => {
+    const items = [makeItem(1, "EVET", "Bora")];
+    const raw = { transactionId: 1, matchedField: "keyword2", matchedValue: "Bora", confidence: "high",
+      suggestedAccountEuId: 2, suggestedAccountName: "wrong", keywordGroup: "generic" };
+    const validate = (change: object) => validateMatches([{ ...raw, ...change }], items, catalog).cleaned[0];
+    expect(validate({})).toMatchObject({ reviewStatus: "suggested", suggestedAccountName: "Bora" });
+    expect(validate({ suggestedAccountEuId: 1 }).reviewStatus).toBe("conflict");
+    expect(validate({ matchedValue: "absent" }).reviewStatus).toBe("conflict");
+    expect(validate({ suggestedAccountEuId: 7 }).reviewStatus).toBe("incomplete");
   });
 });

@@ -6,6 +6,7 @@ import express, {
   type Response,
   type NextFunction,
 } from "express";
+import { classifyLocally } from "./prompts.js";
 import { categorize } from "./categorize.js";
 import { categorizeWithCodex, getCodexModels } from "./categorize-codex.js";
 import type {
@@ -99,16 +100,21 @@ app.get("/health", (_req, res) => {
 });
 
 app.get("/models", async (_req, res) => {
-  const codexModels = await getCodexModels();
+  const codexModels = await getCodexModels().catch((err: unknown) => {
+    if ((err as NodeJS.ErrnoException).code !== "MODULE_NOT_FOUND") throw err;
+    return [];
+  });
   const models = [
     ...MINIMAX_MODELS,
     ...codexModels.map((model) => {
       const contextWindowTokens = OPENAI_CONTEXT_WINDOWS[model.slug];
+      const defaultReasoningEffort = model.slug === "gpt-6-luna" && model.reasoningEfforts.includes("low")
+        ? "low" : model.defaultReasoningEffort;
       return {
         id: codexModelId(model.slug),
         label: `ChatGPT aboneliği · ${model.displayName}${contextWindowTokens ? ` · ${formatContextWindow(contextWindowTokens)}` : " · bağlam uzunluğu doğrulanmadı"}`,
         reasoningEfforts: model.reasoningEfforts,
-        ...(model.defaultReasoningEffort ? { defaultReasoningEffort: model.defaultReasoningEffort } : {}),
+        ...(defaultReasoningEffort ? { defaultReasoningEffort } : {}),
         ...(contextWindowTokens ? { contextWindowTokens } : {}),
         ...(model.slug === (configuredCodexModel || "gpt-6.1-sol") ? { recommended: true } : {}),
       };
@@ -142,7 +148,7 @@ app.get("/models", async (_req, res) => {
 // extension only had access to the matches at the terminal `done` event —
 // so any timeout / error in the middle of the run discarded all earlier
 // batches. See `docs/SAFETY-CONTRACT.md` §3 (operator never loses data).
-app.post("/categorize", async (req: Request, res: Response) => {
+app.post(["/categorize", "/categorize/local"], async (req: Request, res: Response) => {
   const body = req.body as CategorizeRequest;
   if (!body || !Array.isArray(body.items) || !Array.isArray(body.customers)) {
     res.status(400).json({ error: "items[] and customers[] are required" });
@@ -150,6 +156,11 @@ app.post("/categorize", async (req: Request, res: Response) => {
   }
   if (body.items.length === 0) {
     res.status(400).json({ error: "items[] is empty" });
+    return;
+  }
+
+  if (body.protocolVersion !== 2) {
+    res.status(409).json({ error: "Eklentiyi güncelleyin. İşlem bazında sonuç doğrulaması gerekli." });
     return;
   }
 
@@ -167,9 +178,13 @@ app.post("/categorize", async (req: Request, res: Response) => {
   // ("close")`, which only fires once the underlying socket is closed in
   // both directions. We also short-circuit writes when `res.writableEnded`
   // is true, since by then there's nobody listening.
+  const disconnect = new AbortController();
   let clientGone = false;
   res.on("close", () => {
-    if (!res.writableEnded) clientGone = true;
+    if (!res.writableEnded) {
+      clientGone = true;
+      disconnect.abort();
+    }
   });
 
   const write = (event: string, data: unknown) => {
@@ -211,7 +226,7 @@ app.post("/categorize", async (req: Request, res: Response) => {
   try {
     const allMatches: ItemMatch[] = [];
     let lastTotal = 0;
-    let lastSize = 0;
+
     let partial = false;
     let failedBatches: Array<{ batchIndex: number; error: string }> | undefined;
 
@@ -223,10 +238,10 @@ app.post("/categorize", async (req: Request, res: Response) => {
       overrides: body.overrides ?? [],
     };
     const progress = {
-      signal: (req as unknown as { signal?: AbortSignal }).signal,
+      signal: disconnect.signal,
       onBatchStart: (i: number, total: number, size: number) => {
         lastTotal = total;
-        lastSize = size;
+
         write("batch-start", { i, total, size });
       },
       onBatchDone: (i: number, total: number, matches: ItemMatch[]) => {
@@ -248,6 +263,13 @@ app.post("/categorize", async (req: Request, res: Response) => {
       },
     };
 
+    if (req.path === "/categorize/local") {
+      progress.onBatchStart(0, 1, request.items.length);
+      const matches = classifyLocally(request.items, request.customers, request.overrides ?? []);
+      progress.onBatchDone(0, 1, matches);
+      write("done", { model: "yerel", batches: 1, items: matches.length, matches });
+      return;
+    }
     const selectedModel = request.model ?? defaultModel;
     const isCodex = selectedModel.startsWith("codex:");
     const routedRequest = isCodex
@@ -266,7 +288,7 @@ app.post("/categorize", async (req: Request, res: Response) => {
     write("done", {
       model: result.model,
       batches: lastTotal,
-      items: lastSize,
+      items: body.items.length,
       matches: result.matches,
       partial,
       ...(failedBatches ? { failedBatches } : {}),
