@@ -1,5 +1,5 @@
 import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
-import { useOutletContext } from "react-router-dom";
+import { Link, useOutletContext } from "react-router-dom";
 import {
   AlertTriangle,
   ListChecks,
@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import {
   buildKeywordRows,
+  categorize,
   needsReview,
   BULK_COPY_FORMATS,
   bulkCopyLabel,
@@ -25,7 +26,7 @@ import {
   type KeywordRow,
 } from "../../lib/ai.js";
 import { chargeOnce } from "../../lib/charger.js";
-import { loadSession, loadSettings, reconcileReceipt, sessionLock, startPendingCharge, settlePendingCharge, pendingCharges, receiptKey, subscribeStorageKey, type PendingCharge, updateSession, type SessionState } from "../../lib/store.js";
+import { loadSession, loadSettings, loadOverrides, reconcileReceipt, notePendingCharge, sessionLock, startPendingCharge, settlePendingCharge, pendingCharges, receiptKey, subscribeStorageKey, type PendingCharge, updateSession, type SessionState } from "../../lib/store.js";
 import type { ItemMatch, Customer, UnmatchedItem } from "../../types.js";
 import { CODEC_ACCOUNT_EU_ID, CODEC_ACCOUNT_NAME } from "../../types.js";
 import type { RouteCtx } from "../App.js";
@@ -102,6 +103,7 @@ export function StepReview() {
   const [busyFirms, setBusyFirms] = useState<ReadonlySet<string>>(new Set());
   const chargeInFlight = useRef(new Set<string>());
   const [sendingFirm, setSendingFirm] = useState<string | null>(null);
+  const [chargeFailure, setChargeFailure] = useState<{ firm: string; detail: string } | null>(null);
   const reviewMounted = useRef(true);
   useEffect(() => {
     reviewMounted.current = true;
@@ -274,7 +276,7 @@ export function StepReview() {
 
   const customersById = useMemo(() => {
     const m = new Map<string, Customer>();
-    for (const c of session.customers) m.set(c.acntEuId, c);
+    for (const c of session.customers) if (!m.has(c.acntEuId)) m.set(c.acntEuId, c);
     return m;
   }, [session.customers]);
 
@@ -498,7 +500,8 @@ export function StepReview() {
    * düşsün). Section'ın kendisi de reassign sonrası otomatik olarak
    * `groupByFirm`'in bir sonraki render'ında yeni section'a taşınır.
    */
-  const setTxFirm = async (txId: number, accountEuId: string) => {
+  const setTxFirm = async (selection: number | number[], accountEuId: string) => {
+    const ids = new Set(typeof selection === "number" ? [selection] : selection);
     const customer = customersById.get(accountEuId);
     // Codec fallback is a fixed HAR-derived UUID — there's no customer
     // record for it. The override must SET CODEC_ACCOUNT_EU_ID, not
@@ -509,17 +512,14 @@ export function StepReview() {
         ? CODEC_ACCOUNT_NAME
         : (customer?.name ?? null);
     const nextOverrides = { ...session.txFirmOverrides };
-    nextOverrides[txId] = { accountEuId, accountName };
+    for (const id of ids) nextOverrides[id] = { accountEuId, accountName };
     const next: SessionState = { ...session, txFirmOverrides: nextOverrides };
     // Reassign tamamlandığında txId farklı section'a taşınır; selection
     // artık eski section'a ait olduğu için operatör için anlamsız.
     // Hemen temizle ki toolbar sayaç güncellensin ve eski section'da
     // "seçili" rozeti kalmasın.
     setSelected((cur) => {
-      if (!cur.has(txId)) return cur;
-      const next = new Set(cur);
-      next.delete(txId);
-      return next;
+      return new Set([...cur].filter(id => !ids.has(id)));
     });
     setSession(next);
     try {
@@ -644,12 +644,14 @@ export function StepReview() {
   const chargeFirm = async (
     section: { accountEuId: string },
     requestedIds: number[],
+    savedRequest?: PendingCharge,
   ) => {
     const firmId = section.accountEuId;
     if (!requestedIds.length || !sourceMatches || chargeInFlight.current.has(firmId)) return;
     chargeInFlight.current.add(firmId);
     setBusyFirms(new Set(chargeInFlight.current));
-    setError(null);
+    setChargeFailure(null);
+    let recorded = savedRequest;
     try {
       await navigator.locks.request(chargeLock(firmId), { ifAvailable: true }, async lock => {
         if (!lock) throw new Error("Bu firmaya başka bir gönderim sürüyor.");
@@ -662,29 +664,32 @@ export function StepReview() {
           if (!session.loadId || current.loadId !== session.loadId || current.analysisId !== session.analysisId ||
               current.source !== session.source || config.demoMode !== settings.demoMode ||
               config.sessionId !== settings.sessionId) throw new Error("Oturum değişti. Verileri yeniden yükleyin.");
-          const ids = [...new Set(requestedIds)];
-          verifyChargeSelection(current, firmId, ids, receipts);
+          const existing = savedRequest && receipts.find(entry =>
+            entry.accountEuId === firmId && entry.sentAt === savedRequest.sentAt);
+          if (savedRequest && existing?.phase !== "queued") throw new Error("Bu kayıt artık gönderilmemiş durumda değil.");
+          if (existing?.loadId && existing.loadId !== current.loadId) {
+            throw new Error("Bu istek önceki veri yüklemesine ait. Kuyruktan çıkarıp güncel listeden yeniden seçin.");
+          }
+          const ids = existing?.ids ?? [...new Set(requestedIds)];
+          verifyChargeSelection(current, firmId, ids, receipts.filter(entry => entry !== existing));
           const customer = current.customers.find(c => c.acntEuId === firmId);
           if (!/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(firmId) || (!customer && firmId !== CODEC_ACCOUNT_EU_ID)) {
             throw new Error("Firma güncel katalogda bulunamadı.");
           }
-          const receipt: PendingCharge = {
+          const receipt: PendingCharge = existing ?? {
             ids, accountEuId: firmId, sentAt: new Date().toISOString(), confirmed: false, phase: "queued",
+            loadId: current.loadId,
           };
-          await chrome.storage.local.set({ [receiptKey(config.demoMode)]: [...receipts, receipt] });
+          if (!existing) await chrome.storage.local.set({ [receiptKey(config.demoMode)]: [...receipts, receipt] });
           return { config, customer, receipt, loadId: current.loadId };
         });
+        recorded = receipt;
         const sentIds = new Set(receipt.ids);
         setSelected(currentIds => new Set([...currentIds].filter(id => !sentIds.has(id))));
         await navigator.locks.request("3525-charge-dispatch", async () => {
           if (!reviewMounted.current) return;
-          try {
-            await startPendingCharge(config.demoMode, receipt, session, config.sessionId,
-              current => verifyChargeSelection(current, firmId, receipt.ids));
-          } catch (error) {
-            await settlePendingCharge(config.demoMode, receipt, loadId, "rejected");
-            throw error;
-          }
+          await startPendingCharge(config.demoMode, receipt, session, config.sessionId,
+            current => verifyChargeSelection(current, firmId, receipt.ids));
           setSendingFirm(firmId);
           try {
             const result = await chargeOnce(config.sessionId, firmId, customer?.name ?? CODEC_ACCOUNT_NAME,
@@ -708,7 +713,9 @@ export function StepReview() {
         });
       });
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      const detail = err instanceof Error ? err.message : String(err);
+      setChargeFailure({ firm: firmLabel(firmId), detail });
+      if (recorded) await notePendingCharge(settings.demoMode, recorded, detail).catch(console.error);
     } finally {
       chargeInFlight.current.delete(firmId);
       setBusyFirms(new Set(chargeInFlight.current));
@@ -789,7 +796,7 @@ export function StepReview() {
   const reconcile = async (receipt: PendingCharge, succeeded: boolean) => {
     const message = succeeded ? "Bu işlemlerin sunucuda ücretlendirildiğini teyit ediyor musunuz?" :
       "Bu işlemlerin sunucuda ücretlendirilmediğini doğruladınız mı? İşlemler yeniden seçilebilir olacak.";
-    if (!window.confirm(message)) return;
+    if (!receipt.confirmed && !window.confirm(message)) return;
     try {
       await navigator.locks.request(chargeLock(receipt.accountEuId), { ifAvailable: true }, async lock => {
         if (!lock) throw new Error("Bu firmanın gönderimi sürüyor.");
@@ -812,13 +819,57 @@ export function StepReview() {
     } catch (err) { setError(String(err)); }
   };
 
+  const firmLabel = (accountId: string) => accountId === CODEC_ACCOUNT_EU_ID
+    ? CODEC_ACCOUNT_NAME : customersById.get(accountId)?.name.split(" ---- ")[0] ?? "Firma " + accountId.slice(0, 8);
+
   const totalItems = rows.reduce((sum, r) => sum + r.matches.length, 0);
   const chargedTotal = session.chargedIds.length;
   const selectedTotal = selected.size;
   const [editUnresolved, setEditUnresolved] = useState<number | null>(null);
-  const [reviewLimit, setReviewLimit] = useState(25);
+  const [reviewLimit, setReviewLimit] = useState(15);
+  const [manualSearch, setManualSearch] = useState("");
+  const [localRetry, setLocalRetry] = useState(false);
   const unresolved = matches.filter(m => m && needsReview(m) && !session.txFirmOverrides[m.transactionId] &&
     !chargedSet.has(m.transactionId) && !ignoredSet.has(m.transactionId));
+  const manualQuery = normalizeSearch(manualSearch.trim()).replace(/^#/, "");
+  const manualRows = manualQuery ? unresolved.filter(match =>
+    String(match.transactionId).includes(manualQuery) || searchText.get(match.transactionId)?.includes(manualQuery),
+  ) : unresolved;
+
+  const manualGroups = new Map<string, ItemMatch[]>();
+  for (const match of manualRows) {
+    const candidates = match.candidateAccountIds;
+    const key = candidates?.length ? candidates.join(",") : String(match.transactionId);
+    const group = manualGroups.get(key) ?? [];
+    group.push(match);
+    manualGroups.set(key, group);
+  }
+  const groupedManual = [...manualGroups.values()];
+
+  const resolveMissingLocally = async () => {
+    const missing = new Set(unresolved.map(match => match.transactionId));
+    const items = session.items.filter(item => missing.has(item.transactionId));
+    if (!items.length || localRetry || !sourceMatches) return;
+    setLocalRetry(true);
+    try {
+      const result = await categorize(settings.proxyUrl, settings.model, items, session.customers,
+        await loadOverrides(), undefined, { localOnly: true, demoMode: settings.demoMode });
+      const recovered = new Map(result.matches.filter(match => match?.reviewStatus === "suggested" ||
+        (match?.reviewStatus === "conflict" && match.candidateAccountIds?.length))
+        .map(match => [match.transactionId, match]));
+      if (recovered.size > 0) {
+        const matches = session.matches?.map(match => match && (recovered.get(match.transactionId) ?? match));
+        setSession(await updateSession(session, { matches }));
+      }
+      const resolved = [...recovered.values()].filter(match => match.reviewStatus === "suggested").length;
+      toast.push(resolved > 0 ? resolved + " kayıt firma listesine taşındı."
+        : recovered.size > 0 ? "Çakışan kayıtların aday firmaları güncellendi." : "Yeni yerel eşleşme bulunamadı.", "info");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLocalRetry(false);
+    }
+  };
 
   return (
     <div className="section review-page">
@@ -831,33 +882,125 @@ export function StepReview() {
       </p>
 
       {!sourceMatches && <p role="alert">Veri kaynağını doğrulamak için seçili modda listeyi yeniden çekin. Ücretlendirme kapalı.</p>}
-      {busyFirms.size > 0 && <p role="status">
-        {sendingFirm ? "Bir istek gönderiliyor. " : ""}
-        Kuyrukta {busyFirms.size - Number(sendingFirm !== null)} firma bekliyor.
-      </p>}
-      {pending.filter(r => !busyFirms.has(r.accountEuId)).map(r => <p role="alert" key={r.accountEuId + ":" + r.sentAt}>
-        {r.phase === "queued" ? "Gönderilmemiş kuyruk kaydı" : r.confirmed
-          ? "Sunucu onayladı, yerel kayıt tamamlanmadı" : "Gönderim sonucu uzlaştırma bekliyor"}
-        {" · "}{r.ids.length} işlem
-        {r.phase === "queued"
-          ? <button disabled={!sourceMatches} onClick={() => void cancelUnsent(r)}>Kuyruk kaydını kaldır</button>
-          : <>
-            <button disabled={!sourceMatches} onClick={() => void reconcile(r, true)}>Ücretlendirildiğini teyit et</button>
-            {!r.confirmed && <button disabled={!sourceMatches} onClick={() => void reconcile(r, false)}>Ücretlendirilmediğini teyit et</button>}
-          </>}
-      </p>)}
-      {unresolved.length > 0 && <details><summary>Manuel inceleme ({unresolved.length})</summary>
-        {unresolved.slice(0, reviewLimit).map(m => <p key={m.transactionId}>#{m.transactionId} · {m.reviewStatus === "conflict" ? "Çakışmalı" : "Analiz tamamlanamadı"} · {m.reasoning}
-          {" "}{itemsById.get(m.transactionId)?.keyword1} {itemsById.get(m.transactionId)?.keyword2} {itemsById.get(m.transactionId)?.msgContent}
-          {editUnresolved === m.transactionId ? <select defaultValue="" aria-label="Manuel firma"
-            onChange={e => { if (e.target.value) void setTxFirm(m.transactionId, e.target.value); setEditUnresolved(null); }}>
-            <option value="">Firma seçin</option><option value={CODEC_ACCOUNT_EU_ID}>Codec</option>
-            {session.customers.filter(c => c.acntEuId !== CODEC_ACCOUNT_EU_ID).map(c =>
-              <option key={c.acntEuId} value={c.acntEuId}>{c.name}</option>)}
-          </select> : <button onClick={() => setEditUnresolved(m.transactionId)}>Firma seç</button>}
-        </p>)}
-        {unresolved.length > reviewLimit && <button onClick={() => setReviewLimit(n => n + 25)}>Daha fazla göster</button>}
-      </details>}
+      {(pending.length > 0 || busyFirms.size > 0 || chargeFailure) && (
+        <section className="review-charge-panel" aria-labelledby="review-charge-heading">
+          <header className="review-charge-panel__header">
+            <h3 id="review-charge-heading">Ücretlendirme kuyruğu</h3>
+            <Link to="/history">Gönderim geçmişi</Link>
+          </header>
+          {chargeFailure && !pending.some(receipt => receipt.detail === chargeFailure.detail) && <p className="review-charge-panel__error" role="alert">
+            <strong>{chargeFailure.firm}</strong> · {chargeFailure.detail}
+          </p>}
+          <ul className="review-charge-panel__list">
+            {pending.map(receipt => {
+              const active = busyFirms.has(receipt.accountEuId);
+              const waiting = receipt.phase === "queued";
+              const status = active ? (sendingFirm === receipt.accountEuId ? "Gönderiliyor" : "Sırada")
+                : waiting ? "Gönderim başlamadı" : receipt.confirmed ? "Sunucu onayladı" : "Sonuç doğrulanamadı";
+              const detail = receipt.detail ?? (active ? (waiting ? "Önceki gönderim tamamlanınca bu istek gönderilecek." : "Sunucu yanıtı bekleniyor.")
+                : waiting ? "Bu istek sıradayken Review kapanmış veya gönderim kesilmiş olabilir."
+                : receipt.confirmed ? "Ücretlendirme başarılı. Bu cihazdaki işlem kaydı tamamlanmadı."
+                : "Sunucudan kesin sonuç alınamadı. Yeniden göndermeden önce panelden işlem durumunu kontrol et.");
+              return (
+                <li className="review-charge-panel__row" key={receipt.accountEuId + ":" + receipt.sentAt}>
+                  <div className="review-charge-panel__info">
+                    <div><strong>{firmLabel(receipt.accountEuId)}</strong> <span>{receipt.ids.length} işlem</span></div>
+                    <span className="review-charge-panel__status">{status}</span>
+                    <p>{detail}</p>
+                    <details className="review-charge-panel__ids">
+                      <summary>İşlem kimlikleri</summary>
+                      <div>{receipt.ids.join(", ")}</div>
+                    </details>
+                  </div>
+                  {!active && <div className="review-charge-panel__actions">
+                    {waiting ? <>
+                      <button disabled={!sourceMatches} className="primary sm" onClick={() => void chargeFirm(receipt, receipt.ids, receipt)}>Gönder</button>
+                      <button className="ghost sm" onClick={() => void cancelUnsent(receipt)}>Kuyruktan çıkar</button>
+                    </> : <>
+                      <button disabled={!sourceMatches} className="ghost sm" onClick={() => void reconcile(receipt, true)}>
+                        {receipt.confirmed ? "Yerel kaydı tamamla" : "Ücretlendirildi"}
+                      </button>
+                      {!receipt.confirmed && <button disabled={!sourceMatches} className="ghost sm"
+                        onClick={() => void reconcile(receipt, false)}>Ücretlendirilmedi</button>}
+                    </>}
+                  </div>}
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      )}
+      {unresolved.length > 0 && session.model !== null && session.model !== "yerel" && (
+        <div className="manual-review__toolbar">
+          <span className="muted">{unresolved.length} kayıt için model kararı bekleniyor.</span>
+          <Link to="/analyze">Eksik analizi tamamla</Link>
+        </div>
+      )}
+      {unresolved.length > 0 && (session.model === null || session.model === "yerel") && (
+        <details className="manual-review">
+          <summary className="manual-review__heading">Manuel inceleme <span>{unresolved.length} kayıt</span></summary>
+          <div className="manual-review__toolbar">
+            <input type="search" aria-label="Manuel incelemede ara" placeholder="İşlem no veya anahtar kelime ara"
+              value={manualSearch} onChange={event => { setManualSearch(event.target.value); setReviewLimit(15); }} />
+            <button className="ghost sm" disabled={localRetry || !sourceMatches}
+              onClick={() => void resolveMissingLocally()}>{localRetry ? "Eşleştiriliyor…" : "Eksikleri yerelde eşleştir"}</button>
+          </div>
+          {manualRows.length === 0 ? <p className="manual-review__empty">Aramaya uyan kayıt yok.</p> : (
+            <div className="manual-review__scroll">
+              <table>
+                <thead><tr><th scope="col">İşlem no</th><th scope="col">Anahtar kelimeler</th><th scope="col">Durum</th><th scope="col">Firma</th></tr></thead>
+                <tbody>
+                  {groupedManual.slice(0, reviewLimit).map(group => {
+                    const match = group[0];
+                    const item = itemsById.get(match.transactionId);
+                    const keywords = [...new Set(group.flatMap(entry => {
+                      const row = itemsById.get(entry.transactionId);
+                      return [row?.keyword1, row?.keyword2].filter(Boolean);
+                    }))].slice(0, 6);
+                    const candidateFirms = (match.candidateAccountIds ?? []).map(id => customersById.get(id))
+                      .filter((firm): firm is Customer => firm !== undefined);
+                    return (
+                      <tr key={match.transactionId}>
+                        <td className="mono">{group.length === 1 ? "#" + match.transactionId : (
+                          <details><summary>{group.length} işlem</summary>
+                            <p>{group.map(entry => "#" + entry.transactionId).join(", ")}</p>
+                          </details>
+                        )}</td>
+                        <td>
+                          <div className="manual-review__keywords">{keywords.map((keyword, index) => <code key={index}>{keyword}</code>)}</div>
+                          {group.length === 1 && item?.msgContent && <details><summary>Mesaj</summary><p>{item.msgContent}</p></details>}
+                        </td>
+                        <td>
+                          <strong>{match.reviewStatus === "conflict" ? "Çakışmalı" : "Eşleşme bekliyor"}</strong>
+                          <span className="manual-review__reason">{match.reasoning}</span>
+                          {candidateFirms.map(firm => <span className="manual-review__reason" key={firm.acntEuId}>
+                            {firm.name.replace(/\s+\([^()]*\)\s*$/, "")}
+                          </span>)}
+                        </td>
+                        <td>
+                          {editUnresolved === match.transactionId ? (
+                            <select autoFocus defaultValue="" aria-label="Manuel firma"
+                              onChange={event => {
+                                if (event.target.value) void setTxFirm(group.map(entry => entry.transactionId), event.target.value);
+                                setEditUnresolved(null);
+                              }}>
+                              <option value="">Firma seçin</option><option value={CODEC_ACCOUNT_EU_ID}>Codec</option>
+                              {Array.from(customersById.values()).filter(customer => customer.acntEuId !== CODEC_ACCOUNT_EU_ID).map(customer =>
+                                <option key={customer.acntEuId} value={customer.acntEuId}>{customer.name}</option>)}
+                            </select>
+                          ) : <button className="ghost sm" onClick={() => setEditUnresolved(match.transactionId)}>{group.length > 1 ? group.length + " işleme firma seç" : "Firma seç"}</button>}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+              {groupedManual.length > reviewLimit && <button className="ghost sm manual-review__more"
+                onClick={() => setReviewLimit(limit => limit + 15)}>Daha fazla göster</button>}
+            </div>
+          )}
+        </details>
+      )}
       <div className="summary">
         <div>
           <div className="num">{groupedSections.length.toLocaleString("tr-TR")}</div>
@@ -1229,6 +1372,9 @@ function FirmSectionView({
                   </td>
                 )}
                 <td className="tx-conf">
+                  {item.match.suggestionSource === "model" && !isTxOverridden && (
+                    <span className="pill sm warn" title={item.match.reasoning}>Model önerisi</span>
+                  )}
                   <span className={`pill sm ${item.match.confidence}`}>
                     {item.match.confidence}
                   </span>

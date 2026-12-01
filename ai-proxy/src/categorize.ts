@@ -15,6 +15,9 @@ import {
   buildUserPrompt,
   scopeCandidates,
   planBatches,
+  chunkItems,
+  DETAILED_BATCH_SIZE,
+  DETAILED_REVIEW_INSTRUCTION,
   validateMatches,
 } from "./prompts.js";
 
@@ -169,13 +172,13 @@ export async function categorize(
   progress: CategorizeProgress = {},
 ): Promise<CategorizeResponse> {
   const model = req.model ?? process.env.PROXY_DEFAULT_MODEL ?? "MiniMax-M3";
-  const batches = planBatches(req.items, req.customers, req.overrides ?? []);
+  const batches = req.detailedReview ? chunkItems(req.items, DETAILED_BATCH_SIZE) : planBatches(req.items, req.customers, req.overrides ?? []);
   const positions = new Map(req.items.map((item, index) => [item.transactionId, index]));
   const allMatches: ItemMatch[] = new Array(req.items.length);
   const runStartedAt = Date.now();
-  const initialTimeout = progress.initialTimeoutMsOverride ?? INITIAL_TIMEOUT_MS;
-  const globalBudget = progress.globalBudgetMsOverride ?? GLOBAL_BUDGET_MS;
-  const maxTimeout = progress.maxTimeoutMsOverride ?? MAX_TIMEOUT_MS;
+  const initialTimeout = progress.initialTimeoutMsOverride ?? (req.detailedReview ? 180_000 : INITIAL_TIMEOUT_MS);
+  const globalBudget = progress.globalBudgetMsOverride ?? (req.detailedReview ? 20 * 60_000 : GLOBAL_BUDGET_MS);
+  const maxTimeout = progress.maxTimeoutMsOverride ?? (req.detailedReview ? 600_000 : MAX_TIMEOUT_MS);
   const adaptive = new AdaptiveTimeout(initialTimeout, globalBudget, maxTimeout);
 
   console.log(
@@ -222,6 +225,7 @@ export async function categorize(
         adaptive,
         progress.maxRetriesOverride ?? MAX_RETRIES,
         req.reasoningEffort,
+        req.detailedReview,
       );
       adaptive.recordSuccess();
       // Slot 0 of allMatches starts at offset 0; the worker pool starts
@@ -306,6 +310,7 @@ export async function categorize(
           adaptive,
           progress.maxRetriesOverride ?? MAX_RETRIES,
           req.reasoningEffort,
+          req.detailedReview,
         );
         adaptive.recordSuccess();
       } catch (err) {
@@ -429,9 +434,11 @@ async function runOneBatch(
   adaptive?: AdaptiveTimeout,
   maxRetries: number = MAX_RETRIES,
   reasoningEffort?: string,
+  detailedReview = false,
 ): Promise<ItemMatch[]> {
-  const scope = scopeCandidates(items, customers, overrides);
-  const userPrompt = buildUserPrompt(customers, items, overrides, scope);
+  const scope = detailedReview ? undefined : scopeCandidates(items, customers, overrides);
+  const userPrompt = buildUserPrompt(customers, items, overrides, scope, detailedReview, detailedReview && depth > 0);
+  const effort = detailedReview && (!reasoningEffort || reasoningEffort === "low") ? "medium" : reasoningEffort;
   const callStartedAt = Date.now();
   let lastErr: unknown;
   let evidenceUsed = false;
@@ -473,7 +480,7 @@ async function runOneBatch(
       if (signal?.aborted) throw new DOMException("aborted", "AbortError");
 
       try {
-        const canLookup = !evidenceUsed && depth === 0 && scope.size < items.length && model === "MiniMax-M3.1-Flash-Preview";
+        const canLookup = !evidenceUsed && depth === 0 && (scope?.size ?? 0) < items.length && model === "MiniMax-M3.1-Flash-Preview";
         const messages: Anthropic.MessageParam[] = [{ role: "user", content: [{ type: "text", text: userPrompt }] }];
         const request = (lookup: boolean) => client.messages.create(
           {
@@ -481,11 +488,11 @@ async function runOneBatch(
             // Sized so 50 items × full schema + reasoning fit comfortably.
             max_tokens: 16000,
             temperature: 0.2,
-            system: buildSystemPrompt(),
+            system: detailedReview ? buildSystemPrompt() + "\n" + DETAILED_REVIEW_INSTRUCTION : buildSystemPrompt(),
             tools: canLookup ? [ITEM_ANNOTATIONS_TOOL, LOOKUP_EVIDENCE_TOOL] : [ITEM_ANNOTATIONS_TOOL],
             tool_choice: lookup ? { type: "auto" } : { type: "tool", name: "item_annotations" },
-            ...(model === "MiniMax-M3.1-Flash-Preview" && reasoningEffort
-              ? { output_config: { effort: reasoningEffort } }
+            ...(model === "MiniMax-M3.1-Flash-Preview" && effort
+              ? { output_config: { effort } }
               : {}),
             messages,
           },
@@ -538,6 +545,7 @@ async function runOneBatch(
               adaptive,
               maxRetries,
               reasoningEffort,
+              detailedReview,
             );
             const right = await runOneBatch(
               client,
@@ -550,6 +558,7 @@ async function runOneBatch(
               adaptive,
               maxRetries,
               reasoningEffort,
+              detailedReview,
             );
             return [...left, ...right];
           }
@@ -578,60 +587,30 @@ async function runOneBatch(
           );
         }
 
-        // validateMatches is partial-tolerant: returns {cleaned, missing, invalid}.
-        // We repair small gaps with a cheap follow-up call (prefix cache is warm)
-        // and synthesise Codec-fallback placeholders for anything still missing,
-        // so the operator never silently loses records.
-        // validateMatches is partial-tolerant: returns {cleaned, missing, invalid}.
-        // We repair small gaps with a cheap follow-up call (prefix cache is warm)
-        // and synthesise Codec-fallback placeholders for anything still missing,
-        // so the operator never silently loses records.
-        const result = validateMatches(input.matches, items, customers, overrides, scope);
-        const cleaned: ItemMatch[] = [...result.cleaned];
-        const covered = new Set(cleaned.map((m) => m.transactionId));
+        const result = validateMatches(input.matches, items, customers, overrides, scope, detailedReview);
+        const decisions = new Map(result.cleaned.map(match => [match.transactionId, match]));
+        const unresolved = new Set(result.missing);
+        if (detailedReview) {
+          for (const match of result.cleaned) {
+            if (match.reviewStatus === "incomplete") unresolved.add(match.transactionId);
+          }
+        }
 
-        if (depth === 0 && result.missing.length > 0 && result.missing.length <= 5) {
-          // Cheap repair: re-issue just the missing items. The customer
-          // list + system prompt + tool schema are now cached on the API
-          // side, so this is a fraction of the original call's price.
-          // maxRetries=1 — one fresh attempt; if it fails too, we fall
-          // through to synthesis below.
-          console.log(
-            `[runOneBatch] repair pass for ${result.missing.length} missing ` +
-              `txIds (e.g. ${result.missing.slice(0, 5).join(", ")})`,
-          );
-          const missingSet = new Set(result.missing);
-          const repairItems = items.filter((i) => missingSet.has(i.transactionId));
+        if (depth === 0 && unresolved.size && (detailedReview || unresolved.size <= 5)) {
+          const repairItems = items.filter(item => unresolved.has(item.transactionId));
           try {
             const repaired = await runOneBatch(
               client, model, repairItems, customers,
-              signal, depth + 1, overrides, adaptive, 1, reasoningEffort,
+              signal, depth + 1, overrides, adaptive, 1, reasoningEffort, detailedReview,
             );
-            for (const m of repaired) {
-              if (!covered.has(m.transactionId)) {
-                cleaned.push(m);
-                covered.add(m.transactionId);
-              }
-            }
+            for (const match of repaired) decisions.set(match.transactionId, match);
           } catch (err) {
-            console.warn(
-              `[runOneBatch] repair pass failed (${err instanceof Error ? err.message : String(err)}) — falling back to synthesis`,
-            );
+            if (signal?.aborted) throw err;
+            console.warn("[runOneBatch] annotation repair failed", err);
           }
         }
 
-        // Synthesise Codec-fallback placeholders for anything still
-        // uncovered. These land in the __codec_fallback__ row in /review
-        // (suggestedAccountEuId === null), with a `synthetic: …` reasoning
-        // prefix the UI uses for the "Y kayıt AI kapsamadı" subtitle.
-        for (const txId of result.missing) {
-          if (!covered.has(txId)) {
-            cleaned.push(synthesizeCodecFallback(txId));
-            covered.add(txId);
-          }
-        }
-
-        return cleaned;
+        return items.map(({ transactionId }) => decisions.get(transactionId) ?? synthesizeCodecFallback(transactionId));
       } catch (err) {
         lastErr = err;
         if (timedOut) {

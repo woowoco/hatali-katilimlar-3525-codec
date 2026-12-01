@@ -235,6 +235,7 @@ app.post(["/categorize", "/categorize/local"], async (req: Request, res: Respons
       customers: body.customers,
       model: body.model,
       reasoningEffort: body.reasoningEffort,
+      detailedReview: body.detailedReview === true,
       overrides: body.overrides ?? [],
     };
     const progress = {

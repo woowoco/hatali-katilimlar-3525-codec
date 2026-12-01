@@ -488,6 +488,139 @@ describe("catalog evidence and local routing", () => {
     expect(lookupFirmEvidence({ transactionIds: [2] }, [known], catalog, [])).toHaveProperty("error");
   });
 
+  it("handles distinctive typos across firms and preserves ambiguous alternatives", () => {
+    const firms = [
+      { name: "AKSIGORTA ---- Insurance (AK%)", acntEuId: "a" },
+      { name: "AKTIF ---- AKTIFBANK (AKTIF%)", acntEuId: "b" },
+      { name: "YURTICIKARGO ---- Carrier", acntEuId: "c" },
+    ];
+    const items = ["AKSISIGORTA", "AKSIGOTA", "AKSIKORTA", "AKSIGPRTA", "AKIFBANK", "YURTICIKAGRO", "1234567890"]
+      .map((keyword, index) => makeItem(index + 1, keyword));
+    expect(classifyLocally(items, firms, []).map(result => result.suggestedAccountEuId))
+      .toEqual(["a", "a", "a", "a", "b", "c", null]);
+    const uncertain = validateMatches([{ transactionId: 7, matchedField: "keyword1", matchedValue: "1234567890",
+      keywordGroup: "unknown", confidence: "medium", suggestedAccountEuId: 3 }], items, firms).cleaned[0];
+    expect(uncertain).toMatchObject({ reviewStatus: "suggested", suggestionSource: "model", confidence: "low", suggestedAccountEuId: "c" });
+    const ambiguous = [...firms, { name: "AKSIGOTO", acntEuId: "d" }];
+    expect(classifyLocally([items[1]], ambiguous, [])[0].reviewStatus).toBe("conflict");
+    const recovered = validateMatches([{ transactionId: 2, matchedField: "keyword2", matchedValue: "",
+      keywordGroup: "unknown", confidence: "low", suggestedAccountEuId: null }], items, firms).cleaned[0];
+    expect(recovered).toMatchObject({ reviewStatus: "suggested", suggestedAccountEuId: "a", matchedValue: "AKSIGOTA" });
+  });
+
+  it("assigns only an explicit detailed model fallback to Codec", () => {
+    const catalog = [{ name: "Ada", acntEuId: "a" }];
+    const items = [makeItem(1, "Bir firma bulunamadı"), makeItem(2, "Model sonucu bozuk"), makeItem(3, "Model sonucu yok")];
+    const result = validateMatches([
+      { transactionId: 1, matchedField: "keyword1", matchedValue: "Bir firma bulunamadı", suggestedAccountEuId: null },
+      { transactionId: 2, matchedField: "keyword1", matchedValue: "Model sonucu bozuk" },
+    ], items, catalog, [], undefined, true);
+    expect(result.cleaned[0]).toMatchObject({
+      reviewStatus: "unmatched", suggestionSource: "model", suggestedAccountEuId: null,
+    });
+    expect(result.cleaned[1]).toMatchObject({ reviewStatus: "incomplete" });
+    expect(result.missing).toEqual([3]);
+  });
+
+  it("formats each catalog entry on a separate line and attaches nonbinding evidence", () => {
+    const catalog = [
+      { name: "MOBILET ---- Account A", acntEuId: "a" },
+      { name: "MOBILET ---- Account B", acntEuId: "b" },
+      { name: "LCW ---- Retail (LC[WV]%)", acntEuId: "lcw" },
+    ];
+    const prompt = buildUserPrompt(catalog, [makeItem(1, "MOBILEY"), makeItem(2, "LVC")], [], undefined, true);
+    expect(prompt).toContain("1. name=MOBILET ---- Account A\n2. name=MOBILET ---- Account B\n3. name=LCW ---- Retail (LC[WV]%)");
+    expect(prompt).not.toContain(" | candidates=");
+    expect(prompt).toContain('"candidate":1,"field":"keyword1","clue":"mobiley"');
+    expect(prompt).toContain('"candidate":2,"field":"keyword1","clue":"mobiley"');
+    expect(prompt).toContain('"candidate":3,"field":"keyword1","clue":"lvc"');
+  });
+
+  it("recovers confirmed variants and unique spelling against unrelated model guesses or fallback", () => {
+    const catalog = [
+      { name: "LCW ---- Retail (LC[WV]%)", acntEuId: "lcw" }, { name: "IYZICO", acntEuId: "iyz" },
+      { name: "AKSIGORTA", acntEuId: "aks" }, { name: "DEFACTO", acntEuId: "unrelated" },
+    ];
+    const items = [makeItem(1, "LVC", "IPTAL"), makeItem(2, "IYZ", "7CO"),
+      makeItem(3, "AKSIGPRTA"), makeItem(4, "EVET", "İPTAL", "3525")];
+    const result = validateMatches(items.map(item => ({
+      transactionId: item.transactionId, matchedField: "keyword1", matchedValue: item.keyword1,
+      suggestedAccountEuId: item.transactionId === 1 ? null : 4,
+    })), items, catalog, [], undefined, true);
+    expect(result.cleaned.map(match => [match.reviewStatus, match.suggestedAccountEuId])).toEqual([
+      ["suggested", "lcw"], ["suggested", "iyz"], ["suggested", "aks"], ["unmatched", null],
+    ]);
+    expect(result.cleaned[0]).toMatchObject({ matchedField: "keyword1", matchedValue: "LVC" });
+  });
+
+  it("keeps model choices among real alternatives and requires evidence for other choices", () => {
+    const catalog = [
+      { name: "MOBILET ---- Account A", acntEuId: "a" },
+      { name: "MOBILET ---- Account B", acntEuId: "b" },
+      { name: "DEFACTO", acntEuId: "d" },
+    ];
+    const items = [makeItem(1, "MOBILEY"), makeItem(2, "MOBILEY"), makeItem(3, "MT Cüzdan"),
+      makeItem(4, "MOBILEY")];
+    const result = validateMatches([
+      { transactionId: 1, matchedField: "keyword1", matchedValue: "MOBILEY", suggestedAccountEuId: 2 },
+      { transactionId: 2, matchedField: "keyword1", matchedValue: "MOBILEY", suggestedAccountEuId: 3 },
+      { transactionId: 3, matchedField: "keyword1", matchedValue: "MT Cüzdan", suggestedAccountEuId: 1,
+        reasoning: "MT, Mobilet cüzdanının kısaltması olabilir." },
+      { transactionId: 4, matchedField: "keyword1", matchedValue: "Account A", suggestedAccountEuId: 1 },
+    ], items, catalog, [], undefined, true);
+    expect(result.cleaned.map(match => [match.reviewStatus, match.suggestedAccountEuId])).toEqual([
+      ["suggested", "b"], ["incomplete", null], ["suggested", "a"], ["incomplete", null],
+    ]);
+  });
+
+  it("preserves a detailed model verdict and explanation when the local heuristic disagrees", () => {
+    const catalog = [{ name: "Ada", acntEuId: "a" }, { name: "Bora", acntEuId: "b" }];
+    const items = [makeItem(1, "Ada", "EVET", "Bora için bildirim")];
+    const model = { transactionId: 1, matchedField: "msgContent", matchedValue: "Bora",
+      suggestedAccountEuId: 2, reasoning: "İkinci alan genel. Mesajda Bora geçiyor." };
+    expect(validateMatches([model], items, catalog, [], undefined, true).cleaned[0]).toMatchObject({
+      reviewStatus: "suggested", suggestionSource: "model", suggestedAccountEuId: "b",
+      reasoning: expect.stringContaining(model.reasoning),
+    });
+    expect(validateMatches([{ ...model, suggestedAccountEuId: 99 }], items, catalog, [], undefined, true).cleaned[0])
+      .toMatchObject({ reviewStatus: "incomplete", suggestedAccountEuId: null });
+  });
+
+  it("uses catalog code transpositions and keeps valid model choices among duplicate accounts", () => {
+    const catalog = [
+      { name: "LCW ---- Retail (LC[WV]%)", acntEuId: "lcw" },
+      { name: "MOBILET ---- Account A", acntEuId: "a" },
+      { name: "MOBILET ---- Account B", acntEuId: "b" },
+    ];
+    const items = [makeItem(1, "LVC"), makeItem(2, "MOBILEY"), makeItem(3, "L")];
+    const replies = [
+      { transactionId: 1, matchedField: "keyword1", matchedValue: "LVC", suggestedAccountEuId: null },
+      { transactionId: 2, matchedField: "keyword1", matchedValue: "MOBILEY", suggestedAccountEuId: 3 },
+      { transactionId: 3, matchedField: "keyword1", matchedValue: "L", suggestedAccountEuId: null },
+    ];
+    const local = classifyLocally(items, catalog, []);
+    expect(local[0].suggestedAccountEuId).toBe("lcw");
+    expect(local[1]).toMatchObject({ reviewStatus: "conflict", candidateAccountIds: ["a", "b"] });
+    const result = validateMatches(replies, items, catalog).cleaned;
+    expect(result[0]).toMatchObject({ reviewStatus: "suggested", suggestedAccountEuId: "lcw" });
+    expect(result[1]).toMatchObject({ reviewStatus: "suggested", suggestionSource: "model", suggestedAccountEuId: "b" });
+    expect(result[2].reviewStatus).toBe("incomplete");
+    expect(validateMatches([{ ...replies[1], suggestedAccountEuId: 1 }], items, catalog).cleaned[0].reviewStatus)
+      .toBe("conflict");
+  });
+
+  it("uses confirmed spelling aliases only for catalog accounts and whole keywords", () => {
+    const catalog = ["IDO", "KLIQ", "LCW", "IYZICO"].map(name => ({ name, acntEuId: name }));
+    const keywords = ["ISO", "İDİ", "KLQ", "LCM", "lcv", "L C M", "LC", "LSV", "IYIZOCE", "IYZ 7CO", "IZIYCO"];
+    const items = keywords.map((keyword, index) => makeItem(index + 1, keyword));
+    expect(classifyLocally(items, catalog, []).map(match => match.suggestedAccountEuId)).toEqual(
+      ["IDO", "IDO", "KLIQ", "LCW", "LCW", "LCW", "LCW", "LCW", "IYZICO", "IYZICO", "IYZICO"],
+    );
+    expect(classifyLocally([makeItem(1, "IYZ", "7CO")], catalog, [])[0].suggestedAccountEuId).toBe("IYZICO");
+    expect(classifyLocally([makeItem(1, "", "", "ISO")], catalog, [])[0].reviewStatus).toBe("incomplete");
+    expect(classifyLocally([items[0]], catalog.slice(1), [])[0].reviewStatus).toBe("incomplete");
+  });
+
   it("uses a split cancellation code only when both keywords identify a catalog account", () => {
     const bank = { name: "ONIPTAL ---- Opt-out account", acntEuId: "bank" };
     const duplicate = { name: "ONIPTAL ---- Alternate format", acntEuId: "bank" };
@@ -537,7 +670,9 @@ describe("catalog evidence and local routing", () => {
     const validate = (change: object) => validateMatches([{ ...raw, ...change }], items, catalog).cleaned[0];
     expect(validate({})).toMatchObject({ reviewStatus: "suggested", suggestedAccountName: "Bora" });
     expect(validate({ suggestedAccountEuId: 1 }).reviewStatus).toBe("conflict");
-    expect(validate({ matchedValue: "absent" }).reviewStatus).toBe("conflict");
+    expect(validate({ matchedValue: "absent" })).toMatchObject({
+      reviewStatus: "suggested", matchedValue: "Bora", matchedField: "keyword2",
+    });
     expect(validate({ suggestedAccountEuId: 7 }).reviewStatus).toBe("incomplete");
   });
 });

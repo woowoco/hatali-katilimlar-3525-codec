@@ -154,9 +154,10 @@ export function StepAnalyze() {
     [overrides],
   );
 
-  const [modelBudget, setModelBudget] = useState(45);
+  const [modelBudget, setModelBudget] = useState(0);
   const run = async (mode: "model" | "local" | "hybrid" | "retry" = "model") => {
     if (abortRef.current) return;
+    const localFirst = mode === "hybrid" || mode === "retry";
     setError(null);
     setBusy(true);
     setStartedAt(Date.now());
@@ -180,7 +181,8 @@ export function StepAnalyze() {
     const controller = new AbortController();
     let runSession: SessionState | undefined;
     let expired = false;
-    const deadline = window.setTimeout(() => { expired = true; controller.abort(); }, modelBudget * 1000);
+    const deadline = mode === "local" || modelBudget === 0 ? undefined
+      : window.setTimeout(() => { expired = true; controller.abort(); }, modelBudget * 1000);
     abortRef.current = controller;
 
     // Hoisted so the catch-block partial-recovery path can reference
@@ -190,10 +192,20 @@ export function StepAnalyze() {
     // the cluster guard ran, so by then itemsToSend is defined.
     let itemsToSend: UnmatchedItem[] = [];
     let retained: ItemMatch[] = [];
+    let localFallback = new Map<number, ItemMatch>();
     const validated = (matches: ItemMatch[]) => matches.filter(m => m &&
       (settings.demoMode || ["suggested", "unmatched", "conflict", "incomplete"].includes(m.reviewStatus ?? "")),
     );
-    const complete = (matches: ItemMatch[]) => retained.concat(coverAnalysis(itemsToSend, validated(matches)));
+    const mergeLocalFallback = (matches: ItemMatch[]) => {
+      const results = new Map(localFallback);
+      for (const match of validated(matches)) {
+        if (match.reviewStatus !== "incomplete" || !results.has(match.transactionId)) {
+          results.set(match.transactionId, match);
+        }
+      }
+      return [...results.values()];
+    };
+    const complete = (matches: ItemMatch[]) => retained.concat(coverAnalysis(itemsToSend, mergeLocalFallback(matches)));
     runningMatchesRef.current = [];
 
     try {
@@ -205,7 +217,7 @@ export function StepAnalyze() {
       }
       itemsToSend = applySubset(session.items, chosen);
       if (mode === "retry") {
-        const retryIds = new Set((session.matches ?? []).filter(m => m && m.reviewStatus === "incomplete" &&
+        const retryIds = new Set((session.matches ?? []).filter(m => m && (m.reviewStatus === "incomplete" || m.reviewStatus === "conflict") &&
           !session.txFirmOverrides[m.transactionId]).map(m => m.transactionId));
         itemsToSend = itemsToSend.filter(i => retryIds.has(i.transactionId));
         const selectedIds = new Set(itemsToSend.map(i => i.transactionId));
@@ -224,15 +236,11 @@ export function StepAnalyze() {
       runSession = await updateSession(session, {
         txFirmOverrides: pinned, firmOverrides: {},
         subset: chosen, analysisId: crypto.randomUUID(),
-        matches: complete([]), lastBatches: [], lastItemsCount: itemsToSend.length + (mode === "hybrid" ? retained.length : 0),
+        matches: complete([]), lastBatches: [], lastItemsCount: itemsToSend.length + retained.length,
       });
       setSession(runSession);
-      // Opt-in fingerprint clustering: when `clusteringEnabled` is on,
-      // collapse identical (kw1, kw2, msgContent) items into one
-      // representative before sending. The LLM verdict is replicated
-      // back to every cluster member via `expandClusterMatches`. Off
-      // (default) keeps the legacy per-item path verbatim.
-      const clusteringOn = mode === "local" || mode === "hybrid" || settings.clusteringEnabled === true;
+      // Only the deterministic local pass may share exact duplicates.
+      const clusteringOn = mode === "local" || localFirst;
       let llmItems: UnmatchedItem[];
       let expand: (matches: ItemMatch[]) => ItemMatch[];
 
@@ -263,10 +271,10 @@ export function StepAnalyze() {
           saveDebounceRef.current = null;
         }
         try {
-          await checkpointAnalysis(runSession!, retained.concat(validated(runningMatchesRef.current)), {
+          await checkpointAnalysis(runSession!, retained.concat(mergeLocalFallback(runningMatchesRef.current)), {
             model: mode === "local" ? "yerel" : settings.model,
             lastBatches: batchStats(),
-            lastItemsCount: itemsToSend.length + (mode === "hybrid" ? retained.length : 0),
+            lastItemsCount: itemsToSend.length + retained.length,
           });
         } catch (err) {
           console.error("[analyze] checkpoint failed:", err);
@@ -280,28 +288,30 @@ export function StepAnalyze() {
       };
 
       const rules = await loadOverrides();
-      if (mode === "hybrid") {
+      if (localFirst) {
         const local = await categorize(settings.proxyUrl, settings.model, llmItems, session.customers, rules,
           undefined, { signal: controller.signal, demoMode: settings.demoMode, localOnly: true });
         const localMatches = validated(expand(local.matches.filter(Boolean)));
         const protectedIds = new Set([...Object.keys(pinned).map(Number), ...session.chargedIds, ...session.ignoredIds]);
         const plan = planHybrid(itemsToSend, localMatches, protectedIds);
-        retained = plan.retained;
-        await checkpointAnalysis(runSession, plan.initial, {
-          model: "yerel + " + settings.model, lastBatches: [], lastItemsCount: itemsToSend.length,
+        const localCheckpoint = retained.concat(plan.initial);
+        retained = retained.concat(plan.retained);
+        await checkpointAnalysis(runSession, localCheckpoint, {
+          model: "yerel + " + settings.model, lastBatches: [], lastItemsCount: localCheckpoint.length,
         });
         itemsToSend = plan.remaining;
-        // An exact duplicate of a protected row can still be analyzed for its unprotected members.
-        const { representatives, clusterMap } = clusterByFingerprint(itemsToSend);
-        llmItems = representatives;
-        expand = matches => expandClusterMatches(matches, clusterMap);
+        const queuedIds = new Set(itemsToSend.map(item => item.transactionId));
+        localFallback = new Map(plan.initial.filter(match => match.reviewStatus === "conflict" && queuedIds.has(match.transactionId))
+          .map(match => [match.transactionId, match]));
+        llmItems = itemsToSend;
+        expand = matches => matches;
         if (!llmItems.length) {
-          setSession(await updateSession(runSession, { matches: plan.initial, model: "yerel", lastBatches: [], lastItemsCount: plan.initial.length }));
+          setSession(await updateSession(runSession, { matches: localCheckpoint, model: mode === "retry" ? session.model : "yerel", lastBatches: [], lastItemsCount: localCheckpoint.length }));
           toast.push(plan.initial.length + " kayıt yerelde işlendi.", "success");
           if (mounted.current) navigate("/review");
           return;
         }
-        toast.push(retained.length + " kayıt yerelde ayrıldı. Modele " + llmItems.length + " temsilci gönderiliyor.", "info");
+        toast.push(plan.retained.length + " kayıt yerelde ayrıldı. Modele " + llmItems.length + " ayrı kayıt gönderiliyor.", "info");
       }
 
       const result = await categorize(
@@ -350,6 +360,7 @@ export function StepAnalyze() {
           demoMode: settings.demoMode,
           reasoningEffort: settings.modelReasoningEffort,
           localOnly: mode === "local",
+          detailedReview: mode !== "local",
         },
       );
 
@@ -363,9 +374,9 @@ export function StepAnalyze() {
       if (saveDebounceRef.current) clearTimeout(saveDebounceRef.current);
       const next = await updateSession(runSession, {
         matches: finalMatches,
-        model: mode === "hybrid" ? "yerel + " + result.model : result.model,
+        model: localFirst ? "yerel + " + result.model : result.model,
         lastBatches: batchList,
-        lastItemsCount: itemsToSend.length + (mode === "hybrid" ? retained.length : 0),
+        lastItemsCount: itemsToSend.length + retained.length,
       });
       setSession(next);
       if (saveDebounceRef.current) {
@@ -387,7 +398,7 @@ export function StepAnalyze() {
       } else {
         toast.push(
           `${finalMatches.length} işlem incelendi (${result.batches} batch${
-            clusteringOn ? `, clustering açık: ${llmItems.length} temsilci` : ""
+            mode === "local" ? " · yerel inceleme" : " · ayrıntılı model incelemesi"
           })`,
           "success",
         );
@@ -419,7 +430,7 @@ export function StepAnalyze() {
           matches: complete(partialMatches),
           model: mode === "local" ? "yerel" : settings.model,
           lastBatches: batchList,
-          lastItemsCount: itemsToSend.length + (mode === "hybrid" ? retained.length : 0),
+          lastItemsCount: itemsToSend.length + retained.length,
         };
         try {
           setSession(await updateSession(runSession, changes));
@@ -494,32 +505,11 @@ export function StepAnalyze() {
     return Math.max(0, Math.min(b, session.items.length) - Math.min(a, session.items.length));
   }, [busy, draftMode, draftN, draftStart, draftEnd, session.items.length]);
 
-  /**
-   * Subset → cluster result. Holds the actual subset items (what the
-   * operator selected) and, when clustering is ON, the representative
-   * items that the LLM would see (the subset collapsed by fingerprint).
-   *
-   * Single source of truth: the preview counts AND the preview tables
-   * all read from this memo, so `clusterByFingerprint` runs once per
-   * subset/toggle change instead of twice.
-   */
   const subsetItems = useMemo(() => {
     if (busy) return [];
     return applySubset(session.items, buildSubset());
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [busy, session.items, draftMode, draftN, draftStart, draftEnd]);
-
-  /**
-   * Items that would actually reach the LLM. Equal to `subsetItems`
-   * when clustering is OFF; the fingerprint representatives when ON.
-   */
-  const llmItems = useMemo(() => {
-    if (!settings.clusteringEnabled) return subsetItems;
-    return clusterByFingerprint(subsetItems).representatives;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [subsetItems, settings.clusteringEnabled]);
-
-  const representativeCount = llmItems.length;
 
   const progressLabel = progress
     ? progress.batchesTotal
@@ -737,59 +727,13 @@ export function StepAnalyze() {
               <strong>Seçili:</strong>{" "}
               <strong>{previewCount.toLocaleString("tr-TR")}</strong> kayıt
             </div>
-            <div style={{ marginTop: 2, display: "flex", alignItems: "center", gap: 6 }}>
-              <strong>LLM'e gönderilecek:</strong>{" "}
-              <strong>{representativeCount.toLocaleString("tr-TR")}</strong>{" "}
-              {settings.clusteringEnabled ? "temsilci" : "kayıt"}
-              {settings.clusteringEnabled && (
-                <span
-                  className="pill"
-                  style={{
-                    background: "var(--accent-bg, rgba(99,102,241,0.15))",
-                    color: "var(--accent)",
-                    fontSize: 10,
-                    padding: "1px 6px",
-                    marginLeft: 2,
-                  }}
-                  title="Clustering modu: benzer (kw1, kw2, msgContent) kayıtlar tek temsilci olarak gönderilir"
-                >
-                  <Layers size={10} style={{ verticalAlign: "middle", marginRight: 3 }} />
-                  clustering
-                </span>
-              )}
-              {settings.clusteringEnabled && previewCount > 0 && (
-                <span style={{ opacity: 0.7 }}>
-                  · ×{(previewCount / Math.max(representativeCount, 1)).toFixed(1)} kazanç
-                </span>
-              )}
-            </div>
-            {previewCount > 0 && (
-              <span style={{ marginLeft: 0, marginTop: 4, opacity: 0.7, display: "block" }}>
-                ~{Math.ceil(representativeCount / 50)} batch · ~{Math.ceil(representativeCount / 10)}s tahmini
-              </span>
-            )}
+            <p className="muted">Model her kaydın iki anahtar kelimesini ve mesajını ayrı ayrı inceler.</p>
           </div>
         </div>
       )}
 
       {!busy && previewCount > 0 && (
-        <>
-          <PreviewTable
-            title={
-              settings.clusteringEnabled
-                ? "Seçili kayıtlar (subset)"
-                : "AI'ya gönderilecek kayıtlar (önizleme)"
-            }
-            items={subsetItems}
-          />
-          {settings.clusteringEnabled && (
-            <PreviewTable
-              title="LLM'e gönderilecek temsilciler (clustering sonrası)"
-              items={llmItems}
-              accent="clustering"
-            />
-          )}
-        </>
+        <PreviewTable title="Seçili kayıtlar" items={subsetItems} />
       )}
 
       {!busy && activeOverrides.length > 0 && (
@@ -834,11 +778,11 @@ export function StepAnalyze() {
       <div className="row">
         <button disabled={busy || !session.items.length} onClick={() => void run("local")}>Hızlı yerel inceleme</button>
         <button disabled={busy || !session.items.length} onClick={() => void run("hybrid")}>Yerel + yapay zekâ</button>
-        <label>Model süre sınırı <select value={modelBudget} disabled={busy} onChange={event => setModelBudget(Number(event.target.value))}>
-          <option value={45}>45 saniye</option><option value={180}>3 dakika</option><option value={600}>10 dakika</option>
+        <label>Ekranda bekleme sınırı <select value={modelBudget} disabled={busy} onChange={event => setModelBudget(Number(event.target.value))}>
+          <option value={0}>Otomatik durdurma yok</option><option value={180}>3 dakika</option><option value={600}>10 dakika</option>
         </select></label>
-        {session.matches?.some(m => m?.reviewStatus === "incomplete") &&
-          <button disabled={busy} onClick={() => void run("retry")}>Eksikleri modelle incele</button>}
+        {session.matches?.some(m => m?.reviewStatus === "incomplete" || m?.reviewStatus === "conflict") &&
+          <button disabled={busy} onClick={() => void run("retry")}>Eksikleri tamamla</button>}
       </div>
       {liveRows.length > 0 && (
         <div className="batch-list">

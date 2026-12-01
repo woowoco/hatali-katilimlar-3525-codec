@@ -2,7 +2,6 @@ import { describe, expect, it, vi, beforeEach } from "vitest";
 import { categorize } from "../categorize.js";
 import type {
   Customer,
-  ItemMatch,
   UnmatchedItem,
 } from "../types.js";
 
@@ -58,13 +57,13 @@ const items: UnmatchedItem[] = Array.from({ length: 3 }, (_, i) => ({
   id: `${100 + i}|20.08.2026 10:00:00`,
 }));
 
-function responseFor(items: UnmatchedItem[]): ToolCallResponse {
-  const matches: ItemMatch[] = items.map((it, i) => ({
+function responseFor(items: UnmatchedItem[], indices?: (number | null)[]): ToolCallResponse {
+  const matches = items.map((it, i) => ({
     transactionId: it.transactionId,
     matchedField: "keyword1",
     matchedValue: it.keyword1,
     keywordGroup: i === 0 ? "iptal" : i === 1 ? "odeme" : "unknown",
-    suggestedAccountEuId: i === 2 ? null : customer.acntEuId,
+    suggestedAccountEuId: indices ? indices[i] : i === 2 ? null : customer.acntEuId,
     suggestedAccountName: i === 2 ? null : customer.name,
     confidence: i === 2 ? "low" : "high",
     reasoning: "test",
@@ -106,6 +105,50 @@ describe("categorize", () => {
         expect.objectContaining({ type: "tool_result", tool_use_id: "lookup" }),
       ] }]),
     });
+  });
+
+  it("includes the full catalog and every identical row in detailed model review", async () => {
+    const longMessage = "A".repeat(180) + " unique evidence near the end";
+    const detailedItems = [
+      { ...items[0], keyword1: "ALPHA", keyword2: "other", msgContent: longMessage },
+      { ...items[0], transactionId: 999, keyword1: "ALPHA", keyword2: "other", msgContent: longMessage },
+    ];
+    const catalog = [customer, { name: "ALPHA", acntEuId: "a" }, { name: "OTHER FIRM", acntEuId: "b" }];
+    const client = makeFakeClient({ responses: [responseFor(detailedItems, [2, 2])] });
+    await categorize(client as never, { items: detailedItems, customers: catalog, detailedReview: true });
+    const request = client.messages.create.mock.calls[0][0];
+    const prompt = JSON.stringify(request);
+    expect(prompt).toContain("Analyze each transaction independently");
+    expect(prompt).toContain("OTHER FIRM");
+    expect(prompt).toContain("tx=999");
+    expect(prompt).toContain("tx=" + detailedItems[0].transactionId);
+    expect(prompt).toContain(longMessage);
+    expect(prompt).not.toContain(" | candidates=");
+  });
+
+  it("rechecks only the unrelated detailed model suggestion", async () => {
+    const detailedItems = [
+      { ...items[0], keyword1: "LCV" },
+      { ...items[1], keyword1: "MOBILEY" },
+    ];
+    const catalog = [
+      { name: "LCW", acntEuId: "lcw" },
+      { name: "MOBILET ---- Account A", acntEuId: "mobile-a" },
+      { name: "MOBILET ---- Account B", acntEuId: "mobile-b" },
+    ];
+    const client = makeFakeClient({ responses: [
+      responseFor(detailedItems, [null, 1]),
+      responseFor([detailedItems[1]], [3]),
+    ] });
+    const result = await categorize(client as never, {
+      items: detailedItems, customers: catalog, detailedReview: true,
+    });
+    expect(result.matches.map(match => match.suggestedAccountEuId)).toEqual(["lcw", "mobile-b"]);
+    expect(client.messages.create).toHaveBeenCalledTimes(2);
+    const repair = JSON.stringify(client.messages.create.mock.calls[1][0]);
+    expect(repair).toContain("earlier answer was missing or could not be verified");
+    expect(repair).toContain("tx=" + detailedItems[1].transactionId);
+    expect(repair).not.toContain("tx=" + detailedItems[0].transactionId);
   });
 
   it("bounds repeated empty repair replies to one extra call", async () => {

@@ -161,6 +161,21 @@ describe("manual Review button", () => {
     expect(charged).not.toHaveBeenCalled();
   });
 
+  it("groups saved model proposals by firm and charges only on a manual click", async () => {
+    await saveSession({ ...initial, matches: matches.map(match => match.transactionId === 2
+      ? { ...match, reviewStatus: "incomplete" as const,
+          reasoning: "Model firma önerdi ancak katalog kanıtı yetersiz. Öneriyi inceleyin." }
+      : match) });
+    await renderReview();
+    const section = mount.querySelector('section[data-firm-key="' + b + '"]');
+    expect(section?.textContent).toContain("Model önerisi");
+    const button = await selectSecond();
+    expect(charged).not.toHaveBeenCalled();
+    await act(async () => button.click());
+    expect(charged).toHaveBeenCalledOnce();
+    expect(charged).toHaveBeenCalledWith("mock", b, [2], false);
+  });
+
   it("keeps an unknown outcome out of the selection after a lost response", async () => {
     vi.mocked(charged).mockRejectedValue(new Error("lost response"));
     await renderReview();
@@ -168,7 +183,82 @@ describe("manual Review button", () => {
     await act(async () => button.click());
     expect(charged).toHaveBeenCalledTimes(1);
     expect(await pendingCharges(false)).toMatchObject([{ ids: [2], confirmed: false }]);
-    expect(mount.textContent).toContain("uzlaştırma bekliyor");
+    expect(mount.textContent).toContain("Sonuç doğrulanamadı");
+    expect(mount.textContent).toContain("lost response");
+  });
+
+  it("shows the saved firm and resumes an unsent receipt only on a manual click", async () => {
+    await chrome.storage.local.set({ "charge.pending.live.v1": [
+      { accountEuId: b, ids: [2], sentAt: "2026-12-01T00:00:00Z", confirmed: false, phase: "queued" },
+    ] });
+    await renderReview();
+    const queue = mount.querySelector(".review-charge-panel")!;
+    expect(queue.textContent).toContain("Gönderim başlamadı");
+    expect(queue.querySelector("strong")?.textContent).toBe("B");
+    expect(charged).not.toHaveBeenCalled();
+    const send = [...queue.querySelectorAll("button")].find(button => button.textContent === "Gönder")!;
+    await act(async () => send.click());
+    expect(charged).toHaveBeenCalledOnce();
+    expect(charged).toHaveBeenCalledWith("mock", b, [2], false);
+    expect(await pendingCharges(false)).toEqual([]);
+  });
+
+  it("recovers just missing rows through local analysis from Review", async () => {
+    await saveSession({ ...initial, matches: matches.map(match => match.transactionId === 2
+      ? { ...match, reviewStatus: "incomplete" as const, suggestedAccountEuId: null } : match) });
+    const response = "event: done\ndata: " + JSON.stringify({ model: "yerel", batches: 1, items: 1, matches: [matches[1]] }) + "\n\n";
+    const local = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(new Response(response));
+    await renderReview();
+    const action = [...mount.querySelectorAll("button")].find(button => button.textContent === "Eksikleri yerelde eşleştir")!;
+    await act(async () => action.click());
+    expect(local).toHaveBeenCalledTimes(1);
+    expect(String(local.mock.calls[0][0])).toContain("/categorize/local");
+    expect(JSON.parse(String(local.mock.calls[0][1]?.body)).items.map((item: {transactionId: number}) => item.transactionId)).toEqual([2]);
+    expect((await loadSession()).matches?.map(match => match.suggestedAccountEuId)).toEqual([a, b, a]);
+    expect(charged).not.toHaveBeenCalled();
+  });
+
+  it("shows competing accounts once and applies one operator assignment to the group", async () => {
+    await saveSession({ ...initial, matches: matches.map(match => match.transactionId <= 2
+      ? { ...match, reviewStatus: "conflict" as const, candidateAccountIds: [a, b], suggestedAccountEuId: null }
+      : match) });
+    await renderReview();
+    const group = mount.querySelector(".manual-review tbody")!;
+    expect(group.querySelectorAll("tr")).toHaveLength(1);
+    const edit = group.querySelector<HTMLButtonElement>("button")!;
+    expect(edit.textContent).toBe("2 işleme firma seç");
+    await act(async () => edit.click());
+    await act(async () => {
+      const select = group.querySelector("select")!;
+      select.value = b;
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    const saved = await loadSession();
+    expect(saved.txFirmOverrides[1].accountEuId).toBe(b);
+    expect(saved.txFirmOverrides[2].accountEuId).toBe(b);
+    expect(charged).not.toHaveBeenCalled();
+  });
+
+  it("lists explicit model fallback in Codec and keeps technical gaps out of the manual assignment table", async () => {
+    await saveSession({ ...initial, model: "gpt-6-luna", matches: matches.map(match =>
+      match.transactionId === 2
+        ? { ...match, reviewStatus: "unmatched" as const, suggestionSource: "model" as const, suggestedAccountEuId: null }
+        : match.transactionId === 1
+          ? { ...match, reviewStatus: "incomplete" as const, suggestedAccountEuId: null }
+          : match) });
+    await renderReview();
+    expect(mount.querySelector(".review-firm-section.codec")?.textContent).toContain("#2");
+    expect(mount.querySelector(".manual-review")).toBeNull();
+    expect(mount.textContent).toContain("Eksik analizi tamamla");
+    expect(charged).not.toHaveBeenCalled();
+  });
+
+  it("keeps a saved text match with no firm out of the Codec list", async () => {
+    await saveSession({ ...initial, matches: matches.map(match => match.transactionId === 2
+      ? { ...match, reviewStatus: "unmatched" as const, suggestedAccountEuId: null } : match) });
+    await renderReview();
+    expect(mount.querySelector(".review-firm-section.codec")).toBeNull();
+    expect(mount.querySelector(".manual-review")?.textContent).toContain("#2");
   });
 
   it("blocks demo data and legacy sessions in live mode", async () => {

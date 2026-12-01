@@ -23,6 +23,8 @@ export type MatchField = "keyword1" | "keyword2" | "msgContent";
 
 /** One per transactionId — produced by the AI for every input item. */
 export interface ItemMatch {
+  suggestionSource?: "model";
+  candidateAccountIds?: string[];
   reviewStatus?: "suggested" | "unmatched" | "conflict" | "incomplete";
   transactionId: number;
   matchedField: MatchField;
@@ -68,6 +70,7 @@ export interface KeywordOverride {
 }
 
 export interface CategorizeRequest {
+  detailedReview?: boolean;
   protocolVersion?: number;
   items: UnmatchedItem[];
   customers: Customer[];

@@ -76,6 +76,7 @@ export async function categorize(
     signal?: AbortSignal;
     demoMode?: boolean;
     reasoningEffort?: string;
+    detailedReview?: boolean;
     localOnly?: boolean;
   } = {},
 ): Promise<CategorizeResponse> {
@@ -131,7 +132,7 @@ export async function categorize(
     res = await fetch(`${proxyUrl}/${opts.localOnly ? "categorize/local" : "categorize"}`, {
       method: "POST",
       headers: { "content-type": "application/json", accept: "text/event-stream" },
-      body: JSON.stringify({ protocolVersion: 2, items: items.map(({ transactionId, keyword1, keyword2, msgContent }) => ({ transactionId, keyword1, keyword2, msgContent })), customers, model, overrides, reasoningEffort: opts.reasoningEffort }),
+      body: JSON.stringify({ protocolVersion: 2, items: items.map(({ transactionId, keyword1, keyword2, msgContent }) => ({ transactionId, keyword1, keyword2, msgContent })), customers, model, overrides, reasoningEffort: opts.reasoningEffort, detailedReview: opts.detailedReview }),
       signal: opts.signal,
     });
   } catch (err) {
@@ -513,7 +514,11 @@ export function needsReview(match: ItemMatch): boolean {
 
 export function planHybrid(items: UnmatchedItem[], local: ItemMatch[], protectedIds: ReadonlySet<number>) {
   const initial = coverAnalysis(items, local);
-  const retained = initial.filter(match => match.reviewStatus !== "incomplete" || protectedIds.has(match.transactionId));
+  const retained = initial.filter(match => {
+    if (protectedIds.has(match.transactionId)) return true;
+    return match.reviewStatus !== "incomplete" &&
+      !(match.reviewStatus === "conflict" && (match.candidateAccountIds?.length ?? 0) > 1);
+  });
   const retainedIds = new Set(retained.map(match => match.transactionId));
   return { initial, retained, remaining: items.filter(item => !retainedIds.has(item.transactionId)) };
 }

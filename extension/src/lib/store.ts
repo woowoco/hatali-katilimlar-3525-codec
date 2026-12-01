@@ -5,7 +5,7 @@ import type {
   ItemMatch,
   KeywordOverride,
 } from "../types.js";
-import { DEFAULT_SETTINGS } from "../types.js";
+import { CODEC_ACCOUNT_EU_ID, DEFAULT_SETTINGS } from "../types.js";
 
 // chrome.storage.local is the only persistence we use: machine-local,
 // not synced, and survives popup close + browser restart until cleared.
@@ -121,14 +121,45 @@ export async function loadSession(): Promise<SessionState> {
   const raw = await chrome.storage.local.get([SESSION_KEY, CHECKPOINT_KEY]);
   const session: SessionState = { ...EMPTY_SESSION, ...raw[SESSION_KEY] };
   const checkpoint = raw[CHECKPOINT_KEY] as AnalysisCheckpoint | null | undefined;
-  if (!session.matches || !checkpoint || checkpoint.loadId !== session.loadId ||
-      checkpoint.analysisId !== session.analysisId) return session;
-  const completed = new Map(checkpoint.completed.map(match => [match.transactionId, match]));
-  return {
-    ...session, model: checkpoint.model, lastBatches: checkpoint.lastBatches,
-    lastItemsCount: checkpoint.lastItemsCount,
-    matches: session.matches.map(match => match && (completed.get(match.transactionId) ?? match)),
-  };
+  if (!session.matches) return session;
+
+  const activeCheckpoint = checkpoint?.loadId === session.loadId && checkpoint?.analysisId === session.analysisId
+    ? checkpoint : null;
+  const completed = new Map(activeCheckpoint?.completed.map(match => [match.transactionId, match]));
+  const catalog = new Map([...session.customers].reverse().map(customer => [customer.acntEuId, customer.name]));
+  const meaningfulItems = new Set(session.items.filter(item =>
+    [item.keyword1, item.keyword2, item.msgContent].some(field => /\p{L}|\p{N}/u.test(field ?? "")),
+  ).map(item => item.transactionId));
+  const matches = session.matches.map(original => {
+    if (!original) return original;
+    const match = completed.get(original.transactionId) ?? original;
+    const accountId = match.suggestedAccountEuId;
+    // Convert only the previous validator's explicit model-proposal status.
+    // Technical failures, conflicts and unknown/retired account IDs stay out.
+    const oldModelProposal = match.reviewStatus === "incomplete" &&
+      match.reasoning === "Model firma önerdi ancak katalog kanıtı yetersiz. Öneriyi inceleyin.";
+    if (!accountId && match.reviewStatus === "unmatched" && match.suggestionSource !== "model" && meaningfulItems.has(match.transactionId) &&
+        !session.txFirmOverrides[match.transactionId]) {
+      return { ...match, reviewStatus: "incomplete" as const,
+        reasoning: "Firma belirlenemedi. Codec için açık firma seçimi gerekiyor." };
+    }
+    if (!accountId || accountId === CODEC_ACCOUNT_EU_ID) return match;
+    const name = catalog.get(accountId);
+    if (oldModelProposal && name !== undefined) {
+      return { ...match, reviewStatus: "suggested" as const, suggestionSource: "model" as const,
+        suggestedAccountName: name, confidence: "low" as const,
+        reasoning: "Firma model tarafından önerildi. Yerel katalog kanıtı yetersiz." };
+    }
+    if (match.suggestionSource === "model" && name === undefined) {
+      return { ...match, reviewStatus: "incomplete" as const, suggestionSource: undefined,
+        suggestedAccountEuId: null, suggestedAccountName: null, reasoning: "Önerilen firma güncel katalogda bulunamadı." };
+    }
+    return match;
+  });
+  return activeCheckpoint ? {
+    ...session, model: activeCheckpoint.model, lastBatches: activeCheckpoint.lastBatches,
+    lastItemsCount: activeCheckpoint.lastItemsCount, matches,
+  } : { ...session, matches };
 }
 
 /** Save only in-flight annotations. The catalog, original records and
@@ -225,6 +256,8 @@ export interface PendingCharge {
   sentAt: string;
   confirmed: boolean;
   phase?: "queued" | "sending";
+  loadId?: string;
+  detail?: string;
 }
 export function receiptKey(demo: boolean): string {
   return demo ? "charge.pending.demo.v1" : "charge.pending.live.v1";
@@ -232,6 +265,17 @@ export function receiptKey(demo: boolean): string {
 export async function pendingCharges(demo: boolean): Promise<PendingCharge[]> {
   const key = receiptKey(demo);
   return (await chrome.storage.local.get(key))[key] ?? [];
+}
+
+export async function notePendingCharge(demo: boolean, receipt: PendingCharge, detail: string): Promise<void> {
+  await sessionLock(async () => {
+    const receipts = await pendingCharges(demo);
+    const entry = receipts.find(r => r.sentAt === receipt.sentAt && r.accountEuId === receipt.accountEuId);
+    if (!entry) return;
+    await chrome.storage.local.set({
+      [receiptKey(demo)]: receipts.map(r => r === entry ? { ...r, detail } : r),
+    });
+  });
 }
 
 /** Claim a manually queued request before its only POST. */
@@ -250,8 +294,11 @@ export async function startPendingCharge(
     }
     const entry = receipts.find(r => r.sentAt === receipt.sentAt && r.accountEuId === receipt.accountEuId);
     if (entry?.phase !== "queued") throw new Error("Kuyruk kaydı değişti. İstek gönderilmedi.");
+    if (entry.loadId && entry.loadId !== current.loadId) {
+      throw new Error("Bu istek önceki veri yüklemesine ait. Kuyruktan çıkarıp güncel listeden yeniden seçin.");
+    }
     verify(current);
-    await chrome.storage.local.set({ [key]: receipts.map(r => r === entry ? { ...r, phase: "sending" } : r) });
+    await chrome.storage.local.set({ [key]: receipts.map(r => r === entry ? { ...r, phase: "sending", detail: undefined } : r) });
   });
 }
 

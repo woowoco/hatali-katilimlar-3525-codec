@@ -20,6 +20,8 @@ export interface UnmatchedItem {
 export type MatchField = "keyword1" | "keyword2" | "msgContent";
 
 export interface ItemMatch {
+  suggestionSource?: "model";
+  candidateAccountIds?: string[];
   reviewStatus?: "suggested" | "unmatched" | "conflict" | "incomplete";
   transactionId: number;
   matchedField: MatchField;
