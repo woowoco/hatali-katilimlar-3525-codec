@@ -366,7 +366,7 @@ export function OverrideEditor({
   const statusBadge = (row: PreviewRow) => {
     const meta: Record<PreviewStatus, { label: string; cls: string }> = {
       ok: { label: "✓ İçe aktarılacak", cls: "ok" },
-      "firm-unknown": { label: "⚠ firma listede yok", cls: "warn" },
+      "firm-unknown": { label: "firma listede yok", cls: "warn" },
       "no-firm": { label: "✗ firma yok", cls: "err" },
       "no-keywords": { label: "✗ keyword yok", cls: "err" },
       error: { label: "✗ parse hatası", cls: "err" },
@@ -392,7 +392,6 @@ export function OverrideEditor({
   return (
     <div className="override-editor">
       <div className="override-editor__head">
-        <h3 style={{ margin: 0 }}>Özel Yönlendirme Kuralları</h3>
         <span className="muted" style={{ fontSize: 11 }}>
           {allGroups.length} firma · {list.length} kural · {totalKeywords} anahtar kelime
         </span>
@@ -419,13 +418,6 @@ export function OverrideEditor({
           onChange={handleImportFile}
         />
       </div>
-      <p className="muted" style={{ fontSize: 11, marginTop: 4 }}>
-        Model bu kurallara <em>her zaman</em> uyar. Her firma tek bir
-        karttır; aynı firmaya birden fazla keyword eklemek için kartın
-        içindeki input'a virgülle ayrılmış şekilde yazıp{" "}
-        <kbd>Enter</kbd>'a bas.
-      </p>
-
       {/* F2: search filter + F3: dup detection */}
       <div className="override-editor__search-row" style={{ marginTop: 6 }}>
         <div className="override-editor__search-wrap">
@@ -443,7 +435,7 @@ export function OverrideEditor({
             type="text"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Firma, keyword veya nota göre ara…"
+            placeholder="Firma, kelime veya not ara"
             className="override-editor__search"
             style={{ paddingLeft: 24, width: "100%" }}
             spellCheck={false}
@@ -459,14 +451,13 @@ export function OverrideEditor({
       {dupWarnings.length > 0 && (
         <div className="override-editor__dupwarn">
           <AlertCircle size={11} style={{ verticalAlign: "middle" }} />{" "}
-          {dupWarnings.length} çakışma var — aşağıdaki vurgulanan kartları kontrol et.
+          {dupWarnings.length} çakışma var. Vurgulanan kartları kontrol et.
         </div>
       )}
 
       <details className="override-editor__bulk">
         <summary>
-          <FileText size={11} style={{ verticalAlign: "middle" }} /> Toplu
-          içe aktar (Eski format — pipe / TSV / CSV)
+          <FileText size={11} style={{ verticalAlign: "middle" }} /> Tablodan toplu ekle
         </summary>
         <p className="muted" style={{ fontSize: 10, marginTop: 4 }}>
           Yeni kurallar için JSON içe aktar kullanın — eski format hâlâ desteklenir.
@@ -773,7 +764,7 @@ function FirmRuleCard({
           className="firm-rule-card__mode"
           title="Eşleşme modu"
         >
-          <option value="contains">İçerir (substring)</option>
+          <option value="contains">Kelimeyi içeriyorsa</option>
           <option value="exact">Tam eşleşme (==)</option>
         </select>
         <span
@@ -784,7 +775,7 @@ function FirmRuleCard({
               : "Firma müşteri listesinde yok — kural modele gider ama chargeOnce throw eder (acntEuId boş)"
           }
         >
-          {firmKnown ? "✓ listede" : "⚠ listede yok"}
+          {firmKnown ? "Listede var" : "Firma listede yok"}
         </span>
         {groupUsage && groupUsage.totalMatchCount > 0 && (
           <span
@@ -808,7 +799,7 @@ function FirmRuleCard({
       <div className="firm-rule-card__chips">
         {chips.length === 0 && (
           <span className="muted" style={{ fontSize: 11 }}>
-            (henüz anahtar kelime yok — aşağıdan ekle)
+            Henüz kelime yok.
           </span>
         )}
         {chips.map(({ ruleId, keyword }) => (
@@ -833,7 +824,7 @@ function FirmRuleCard({
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={handleKey}
-          placeholder={`keyword ekle — birden fazlaysa virgülle ayır (örn. EVET, iptal, kredi)`}
+          placeholder="Kelime ekle. Birden fazlaysa virgülle ayır."
           spellCheck={false}
         />
         <button

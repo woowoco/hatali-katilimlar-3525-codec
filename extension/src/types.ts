@@ -20,7 +20,7 @@ export interface UnmatchedItem {
 export type MatchField = "keyword1" | "keyword2" | "msgContent";
 
 export interface ItemMatch {
-  suggestionSource?: "model";
+  suggestionSource?: "model" | "memory";
   candidateAccountIds?: string[];
   reviewStatus?: "suggested" | "unmatched" | "conflict" | "incomplete";
   transactionId: number;
@@ -157,11 +157,10 @@ export interface Settings {
    */
   demoMode: boolean;
   /**
-   * Opt-in fingerprint clustering. When true, /analyze groups items by
-   * normalized (kw1, kw2, msgContent) before sending, sending ONE
-   * representative per cluster to the LLM and replicating the LLM's
-   * verdict to all cluster members on the way back. Off by default —
-   * the existing per-row LLM path is the safe baseline for production.
+   * Fingerprint clustering, on by default. /analyze sends ONE representative
+   * of records whose (kw1, kw2, msgContent) are exactly identical and copies
+   * its verdict to the others. The model sees the same text either way, so
+   * only waiting time changes. When false, every record is sent separately.
    *
    * Safety contract: this only changes how many LLM calls happen, not
    * who triggers them. `chargeOnce` still requires a manual UI click.
@@ -169,15 +168,19 @@ export interface Settings {
    * no txId is ever lost, duplicated, or remapped.
    */
   clusteringEnabled?: boolean;
+  /** Marks which one-time changes of stored settings were applied. */
+  settingsVersion?: number;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
   sessionId: "",
   proxyUrl: "http://localhost:8787",
-  model: "MiniMax-M3",
+  model: "claude:sonnet",
+  modelReasoningEffort: "low",
   throttleMs: 200,
   demoMode: false,
-  clusteringEnabled: false,
+  clusteringEnabled: true,
+  settingsVersion: 2,
 };
 
 // --- Charge flow ------------------------------------------------------------

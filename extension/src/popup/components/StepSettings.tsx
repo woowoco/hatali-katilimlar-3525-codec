@@ -4,13 +4,9 @@ import {
   FlaskConical,
   FileSearch,
   KeyRound,
-  Layers,
-  ListChecks,
   RefreshCw,
   Save,
   Trash2,
-  Download,
-  Upload,
 } from "lucide-react";
 import { fetchModels } from "../../lib/ai.js";
 import { DEMO_FIXTURE } from "../../lib/api-mock.js";
@@ -21,21 +17,17 @@ import {
   clearSession,
   EMPTY_SESSION,
   loadAudit,
-  loadOverrides,
-  saveOverrides,
   saveSession,
   saveSettings,
   type SessionState,
 } from "../../lib/store.js";
-import {
-  exportOverridesToJson,
-  importOverridesFromJson,
-  formatImportSummary,
-  triggerDownload,
-} from "../../lib/overrideExport.js";
 import type { ModelInfo } from "../../types.js";
 import type { RouteCtx } from "../App.js";
 import { useToast } from "./Toast.js";
+
+const EFFORT_LABEL: Record<string, string> = {
+  minimal: "En düşük", low: "Düşük", medium: "Orta", high: "Yüksek", xhigh: "Çok yüksek", max: "En yüksek",
+};
 
 export function StepSettings() {
   const ctx = useOutletContext<RouteCtx>();
@@ -52,7 +44,6 @@ export function StepSettings() {
     message?: string;
   }>({ state: "idle" });
   const harInputRef = useRef<HTMLInputElement>(null);
-  const overridesFileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     loadAudit().then((a) => setAuditCount(a.length));
@@ -120,13 +111,13 @@ export function StepSettings() {
           ? `bulundu ve doğrulandı (${result.cookieName})`
           : `bulundu (${result.cookieName}) — backend doğrulaması başarısız, elle kontrol et`;
       setDiscoverStatus({ state: "ok", message: msg });
-      toast.push("Session otomatik bulundu", "success");
+      toast.push("Panel oturumu bulundu", "success");
     } else {
       setDiscoverStatus({
         state: "fail",
         message: result.error ?? "session bulunamadı",
       });
-      toast.push("Session bulunamadı", "error");
+      toast.push("Panel oturumu bulunamadı", "error");
     }
   };
 
@@ -157,7 +148,7 @@ export function StepSettings() {
       }
       setSettings({ ...settings, sessionId: imported.sessionId });
       setDiscoverStatus({ state: "ok", message: "Oturum HAR'dan alındı." });
-      toast.push("Session HAR'dan alındı", "success");
+      toast.push("Oturum HAR'dan alındı", "success");
     } catch (err) {
       setDiscoverStatus({
         state: "fail",
@@ -168,10 +159,10 @@ export function StepSettings() {
   };
 
   const handleClearAudit = async () => {
-    if (!confirm(`${auditCount} audit kaydı silinecek. Emin misin?`)) return;
+    if (!confirm(`${auditCount} gönderim kaydı kalıcı olarak silinsin mi?`)) return;
     await clearAudit();
     setAuditCount(0);
-    toast.push("Audit log temizlendi", "info");
+    toast.push("Gönderim geçmişi temizlendi", "info");
   };
 
   /**
@@ -203,7 +194,7 @@ export function StepSettings() {
       catch { /* non-fatal: in-memory toggle still works for this session */ }
     }
     toast.push(
-      "Demo verisi yüklendi — İncele sekmesine geçebilirsin.",
+      "Demo verisi yüklendi.",
       "success",
     );
     navigate("/review");
@@ -241,9 +232,8 @@ export function StepSettings() {
       session.customers.length > 0;
     if (!hasData) return;
     const ok = confirm(
-      "Demo verisi (müşteri listesi, kayıtlar, AI eşleşmeleri, ücretlendirme ve override'lar) silinecek.\n\n" +
-        "Demo modu da kapatılacak — bir sonraki 'Müşterileri ve listeyi çek' gerçek backend'e gidecek.\n\n" +
-        "Audit log ve kalıcı keyword kuralların korunacak.\n\n" +
+      "Yüklü liste, analiz sonuçları ve düzeltmeler silinecek, demo modu kapanacak.\n\n" +
+        "Sonraki veri çekme işlemi gerçek panele gider. Gönderim geçmişi, firma hafızası ve kelime kuralları korunur.\n\n" +
         "Devam edilsin mi?",
     );
     if (!ok) return;
@@ -258,7 +248,7 @@ export function StepSettings() {
         await saveSettings(nextSettings);
       }
       toast.push(
-        "Demo verisi silindi ve demo modu kapatıldı — gerçek backend'e geçebilirsin.",
+        "Yüklü veri silindi, demo modu kapandı.",
         "info",
       );
       // Force-navigate to /settings so any stale /review state (cached
@@ -281,63 +271,60 @@ export function StepSettings() {
     session.matches !== null ||
     session.customers.length > 0;
 
-  /**
-   * Export the operator's keyword → firm override rules to a JSON file.
-   * Same envelope / file shape as the OverrideEditor's button, so an
-   * export from either surface is importable from the other without
-   * translation. Useful as a backup mechanism or to seed another
-   * machine.
-   */
-  const handleExportOverrides = async () => {
-    const list = await loadOverrides();
-    if (list.length === 0) {
-      toast.push("Dışa aktarılacak kural yok", "info");
-      return;
-    }
-    const envelope = exportOverridesToJson(list);
-    triggerDownload(envelope);
-    toast.push(`${list.length} kural dışa aktarıldı`, "success");
-  };
-
-  const handleImportOverridesClick = () => overridesFileInputRef.current?.click();
-
-  const handleImportOverridesFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = "";
-    if (!file) return;
-    try {
-      const text = await file.text();
-      const current = await loadOverrides();
-      const summary = importOverridesFromJson(text, current);
-      if (summary.rejected) {
-        toast.push(summary.rejected, "error");
-        return;
-      }
-      await saveOverrides(summary.next);
-      toast.push(formatImportSummary(summary), "success");
-    } catch (err) {
-      toast.push(
-        `İçe aktarma hatası: ${err instanceof Error ? err.message : String(err)}`,
-        "error",
-      );
-    }
-  };
-
   const selectedModelInfo = models.find((model) => model.id === settings.model);
 
   return (
     <div className="section">
-      <h2>Bağlantı Ayarları</h2>
-      <p className="muted" style={{ marginTop: 0, fontSize: 11 }}>
-        Admin-panel'de oturumun açıkken <b>Oturumu otomatik bul</b> butonu
-        çerezi okuyup backend'e doğrular. Alternatif olarak manuel
-        yapıştırabilirsin:{" "}
-        <code className="kbd">sessionid</code> değerini tarayıcının DevTools
-        → Network sekmesinden bir <code className="kbd">/api/Menu3525/*</code>{" "}
-        isteğinin <code className="kbd">sessionid</code> başlığından kopyala.
-      </p>
+      <h2>Ayarlar</h2>
 
-      <label>AI Proxy URL</label>
+      <div className="card">
+        <h3>Admin panel oturumu</h3>
+        <p className="card__text">Panel başka sekmede açıkken otomatik bulunur. Bulunamazsa HAR dosyasından alabilir veya kimliği yapıştırabilirsin.</p>
+      <div className="row">
+        <input
+          type="text"
+          aria-label="Panel oturum kimliği"
+          value={settings.sessionId}
+          onChange={(e) =>
+            setSettings({ ...settings, sessionId: e.target.value.trim() })
+          }
+          placeholder="Oturum kimliği (sessionid)"
+          spellCheck={false}
+        />
+        <button
+          onClick={handleAutoDiscover}
+          disabled={discoverStatus.state === "running"}
+          title="admin-panel.codec.com.tr çerezinden otomatik bul"
+        >
+          <KeyRound size={14} /> Otomatik bul
+        </button>
+        <button
+          onClick={handleHarPick}
+          disabled={discoverStatus.state === "running"}
+          title="DevTools'tan dışa aktarılan HAR dosyasından session'ı oku"
+        >
+          <FileSearch size={14} /> HAR'dan al
+        </button>
+        <input
+          ref={harInputRef}
+          type="file"
+          accept=".har,application/json,text/plain"
+          onChange={handleHarFile}
+          style={{ display: "none" }}
+        />
+      </div>
+      {discoverStatus.state !== "idle" && discoverStatus.message && (
+        <p className={discoverStatus.state === "fail" ? "hint danger" : "hint"} role="status">
+          {discoverStatus.state === "running"
+            ? "Aranıyor…"
+            : discoverStatus.message}
+        </p>
+      )}
+      </div>
+
+      <div className="card">
+        <h3>Yapay zekâ</h3>
+      <label>AI proxy adresi</label>
       <div className="row">
         <input
           type="text"
@@ -347,14 +334,14 @@ export function StepSettings() {
           }
           spellCheck={false}
         />
-        <button onClick={refreshModels} disabled={busy} title="Modelleri çek">
+        <button onClick={refreshModels} disabled={busy} title="Bağlantıyı yeniden dene" aria-label="Bağlantıyı yeniden dene">
           <RefreshCw size={12} className={busy ? "spin" : ""} />
         </button>
         {proxyOk === true && <span className="pill success">erişilebilir</span>}
         {proxyOk === false && <span className="pill danger">erişilemedi</span>}
       </div>
 
-      <label style={{ marginTop: 10 }}>Model</label>
+      <label>Model</label>
       <select
         value={settings.model}
         onChange={(e) => {
@@ -367,7 +354,7 @@ export function StepSettings() {
           });
         }}
       >
-        {models.length === 0 && <option value={settings.model}>(yüklenmedi)</option>}
+        {models.length === 0 && <option value={settings.model}>{settings.model}</option>}
         {models.map((m) => (
           <option key={m.id} value={m.id}>
             {m.label}
@@ -377,7 +364,7 @@ export function StepSettings() {
 
       {selectedModelInfo?.reasoningEfforts && selectedModelInfo.reasoningEfforts.length > 0 && (
         <>
-          <label style={{ marginTop: 10 }}>Düşünme seviyesi</label>
+          <label>Düşünme seviyesi</label>
           <select
             value={settings.modelReasoningEffort ?? selectedModelInfo.defaultReasoningEffort ?? selectedModelInfo.reasoningEfforts[0]}
             onChange={(e) =>
@@ -385,67 +372,45 @@ export function StepSettings() {
             }
           >
             {selectedModelInfo.reasoningEfforts.map((effort) => (
-              <option key={effort} value={effort}>{effort}</option>
+              <option key={effort} value={effort}>{EFFORT_LABEL[effort] ?? effort}</option>
             ))}
           </select>
-          <p className="muted" style={{ fontSize: 11, marginTop: 4 }}>
-            Seçilen modelin desteklediği seviyeler gösterilir. Daha yüksek seviye daha uzun sürebilir.
-          </p>
+          <p className="hint">Yüksek seviye daha uzun sürer.</p>
         </>
       )}
-
-      <label style={{ marginTop: 10 }}>Session ID</label>
-      <div className="row">
-        <textarea
-          value={settings.sessionId}
-          onChange={(e) =>
-            setSettings({ ...settings, sessionId: e.target.value.trim() })
-          }
-          placeholder="UUID (örn. 7bf829b4-d757-4e4b-9912-7dfcbc5c7c58)"
-          rows={2}
-          style={{ flex: 1 }}
-        />
-        <button
-          onClick={handleAutoDiscover}
-          disabled={discoverStatus.state === "running"}
-          title="admin-panel.codec.com.tr çerezinden otomatik bul"
-        >
-          <KeyRound size={12} /> Oturumu otomatik bul
-        </button>
-        <button
-          onClick={handleHarPick}
-          disabled={discoverStatus.state === "running"}
-          title="DevTools'tan dışa aktarılan HAR dosyasından session'ı oku"
-        >
-          <FileSearch size={12} /> HAR'dan al
-        </button>
-        <input
-          ref={harInputRef}
-          type="file"
-          accept=".har,application/json,text/plain"
-          onChange={handleHarFile}
-          style={{ display: "none" }}
-        />
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={settings.clusteringEnabled ?? true}
+            onChange={async (e) => {
+              const next = { ...settings, clusteringEnabled: e.target.checked };
+              setSettings(next);
+              // Persist immediately — the toggle drives the /analyze run
+              // shape, so it has to survive a popup reload.
+              try { await saveSettings(next); }
+              catch (err) {
+                toast.push(
+                  `Ayar kaydedilemedi: ${err instanceof Error ? err.message : String(err)}`,
+                  "error",
+                );
+              }
+            }}
+          />
+          Aynı metinleri modele bir kez sor
+        </label>
+        <p className="hint">Cevap aynı metnin bütün kayıtlarına uygulanır, analiz çok daha hızlı biter.</p>
       </div>
-      {discoverStatus.state !== "idle" && discoverStatus.message && (
-        <p
-          className={
-            discoverStatus.state === "ok"
-              ? "muted"
-              : discoverStatus.state === "fail"
-                ? "danger"
-                : "muted"
-          }
-          style={{ fontSize: 11, marginTop: 4, marginBottom: 0 }}
-        >
-          {discoverStatus.state === "running"
-            ? "Aranıyor…"
-            : discoverStatus.message}
-        </p>
-      )}
 
-      <label style={{ marginTop: 10 }}>İstekler arası bekleme (ms)</label>
+      <div className="actions">
+        <button className="primary" onClick={save} disabled={busy}><Save size={14} /> Kaydet ve devam et</button>
+      </div>
+
+      <details className="card options">
+        <summary>Gelişmiş</summary>
+        <label htmlFor="throttle">İstekler arası bekleme (ms)</label>
       <input
+        id="throttle"
+        className="narrow"
         type="number"
         min={0}
         max={5000}
@@ -458,158 +423,16 @@ export function StepSettings() {
           })
         }
       />
-
-      <div className="row" style={{ marginTop: 14 }}>
-        <button className="primary" onClick={save} disabled={busy}>
-          <Save size={12} /> Kaydet ve devam et
-        </button>
-      </div>
-
-      <div
-        className="row"
-        style={{ marginTop: 16, paddingTop: 12, borderTop: "1px solid var(--border)" }}
-      >
-        <span className="muted" style={{ fontSize: 11 }}>
-          Audit log: <strong>{auditCount}</strong> kayıt
-        </span>
-        <button
-          onClick={handleClearAudit}
-          disabled={auditCount === 0}
-          title="Audit logu temizle"
-        >
-          <Trash2 size={12} /> Temizle
-        </button>
-      </div>
-
-      <div
-        style={{
-          marginTop: 16,
-          paddingTop: 12,
-          borderTop: "1px solid var(--border)",
-        }}
-      >
-        <label
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: 6,
-            fontWeight: 500,
-            margin: 0,
-          }}
-        >
-          <ListChecks size={12} /> Özel Yönlendirme Kuralları
-        </label>
-        <p className="muted" style={{ fontSize: 11, marginTop: 4 }}>
-          Kurallar artık <b>Verileri Çek</b> sekmesinde — müşteri listesi
-          çekildikten sonra firma adları doğrudan eşleşir ve AI
-          tarafından otomatik tespit edilemeyen keyword'ler için hızlı
-          kural ekleme paneli görünür.
-        </p>
-        <div className="row" style={{ marginTop: 8 }}>
-          <button
-            disabled={session.items.length === 0 && session.customers.length === 0}
-            onClick={() => navigate("/fetch")}
-            title={
-              session.items.length === 0 && session.customers.length === 0
-                ? "Önce Verileri Çek sekmesinden veri çek"
-                : "Verileri Çek sekmesine git"
-            }
-          >
-            <ListChecks size={12} /> Kuralları yönet →
-          </button>
-          <button
-            className="ghost sm"
-            onClick={handleExportOverrides}
-            title="Tüm override kurallarını JSON dosyası olarak indir"
-          >
-            <Download size={11} /> JSON indir
-          </button>
-          <button
-            className="ghost sm"
-            onClick={handleImportOverridesClick}
-            title="JSON dosyasından kuralları içe aktar"
-          >
-            <Upload size={11} /> JSON yükle
-          </button>
-          <input
-            ref={overridesFileInputRef}
-            type="file"
-            accept="application/json,.json"
-            style={{ display: "none" }}
-            onChange={handleImportOverridesFile}
-          />
-        </div>
-      </div>
-
-      <div
-        style={{
-          marginTop: 16,
-          paddingTop: 12,
-          borderTop: "1px solid var(--border)",
-        }}
-      >
-        <label
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: 6,
-            cursor: "pointer",
-            fontWeight: 500,
-          }}
-        >
-          <input
-            type="checkbox"
-            checked={settings.clusteringEnabled ?? false}
-            onChange={async (e) => {
-              const next = { ...settings, clusteringEnabled: e.target.checked };
-              setSettings(next);
-              // Persist immediately — the toggle drives the /analyze run
-              // shape, so it has to survive a popup reload.
-              try { await saveSettings(next); }
-              catch (err) {
-                toast.push(
-                  `Clustering ayarı kaydedilemedi: ${err instanceof Error ? err.message : String(err)}`,
-                  "error",
-                );
-              }
-            }}
-          />
-          <Layers size={12} /> Clustering modu (fingerprint ön-analizi)
-        </label>
-        <p className="muted" style={{ fontSize: 11, marginTop: 4 }}>
-          LLM'e göndermeden önce normalize edilmiş{" "}
-          <code className="kbd">(kw1, kw2, msgContent)</code> üçlüsü aynı
-          olan kayıtları tek temsilci olarak gönderir; cevap tüm kümeye
-          uygulanır. <b>Daha az LLM çağrısı, daha düşük maliyet.</b> Şarj
-          akışı değişmez — hâlâ her satırı sen manuel tetiklersin.
-        </p>
-      </div>
-
-      <div
-        style={{
-          marginTop: 16,
-          paddingTop: 12,
-          borderTop: "1px solid var(--border)",
-        }}
-      >
-        <label
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: 6,
-            cursor: "pointer",
-            fontWeight: 500,
-          }}
-        >
+        <p className="hint">Değişiklik Kaydet ile geçerli olur.</p>
+        <h3>Demo modu</h3>
+        <label className="check">
           <input
             type="checkbox"
             checked={settings.demoMode}
             onChange={async (e) => {
               const next = { ...settings, demoMode: e.target.checked };
               setSettings(next);
-              // Persist immediately — the operator expects the toggle to
-              // survive a popup reload (otherwise they forget they turned
-              // it on and StepFetch / StepAnalyze will hit the live API).
+              // Persist immediately, otherwise a reload would silently return to the live API.
               try { await saveSettings(next); }
               catch (err) {
                 toast.push(
@@ -619,28 +442,18 @@ export function StepSettings() {
               }
             }}
           />
-          <FlaskConical size={12} /> Demo modu (mock veri)
+          Örnek veriyle çalış
         </label>
-        <p className="muted" style={{ fontSize: 11, marginTop: 4 }}>
-          Admin-panel-api ve AI proxy çağrıları extension'ın içindeki fixture
-          ile cevaplanır — gerçek backend'e <b>hiçbir istek gitmez</b>. Sadece
-          arayüz doğrulaması içindir; production'da kapalı kalmalı.
-        </p>
-        <div className="row" style={{ marginTop: 8 }}>
-          <button onClick={handleLoadDemoData}>
-            <FlaskConical size={12} /> Demo verisini yükle
-          </button>
-          {demoDataLoaded && (
-            <button
-              className="danger"
-              onClick={handleClearDemoData}
-              title="Demo verisini sil — tüm UI sıfırlanır, settings + audit log + override kuralları korunur"
-            >
-              <Trash2 size={12} /> Demo verisini sil
-            </button>
-          )}
+        <p className="hint">Panele ve AI proxy'ye hiçbir istek gitmez.</p>
+        <div className="actions">
+          <button onClick={handleLoadDemoData}><FlaskConical size={14} /> Demo verisini yükle</button>
+          {demoDataLoaded && <button className="danger" onClick={handleClearDemoData}><Trash2 size={14} /> Yüklü veriyi sil</button>}
         </div>
-      </div>
+        <h3>Gönderim geçmişi</h3>
+        <div className="actions">
+          <button className="danger" onClick={handleClearAudit} disabled={auditCount === 0}><Trash2 size={14} /> {auditCount.toLocaleString("tr-TR")} kaydı sil</button>
+        </div>
+      </details>
     </div>
   );
 }

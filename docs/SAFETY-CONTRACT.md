@@ -16,13 +16,14 @@ The AI categorizes. It does **not** charge. Specifically:
 - `categorize()` (in `ai-proxy/src/categorize.ts`) makes
   `client.messages.create(...)` calls and parses structured `tool_use`
   responses. It never calls `/api/Menu3525/Charged`.
-- The system prompt (in `ai-proxy/src/prompts.ts::buildSystemPrompt`)
+- The system prompt (in `ai-proxy/src/prompts.ts::buildSystemPrompt` and
+  `ai-proxy/src/categorize-claude.ts::buildClaudeSystemPrompt`)
   contains the literal line `"READ-ONLY"` and forbids the AI from
   suggesting bulk auto-charges.
 - `extension/src/popup/components/StepReview.tsx` and any other UI code:
   the only way `chargeOnce()` is invoked is from a real `onClick`
-  attached to one of the per-row buttons ("Tümünü ücretlendir" /
-  "Seçili"). There is no `setInterval`, `setTimeout`, `useEffect`, or
+  attached to a firm's "Ücretlendir (N)" button, or to "Gönder" on an
+  unsent receipt. There is no `setInterval`, `setTimeout`, `useEffect`, or
   scheduler that fires a charge.
 
 When in doubt, grep:
@@ -58,20 +59,40 @@ write-capable surfaces are:
 - `extension/src/popup/components/OverrideEditor.tsx`
   (bulk paste / JSON import / per-row edit) — writes
   `overrides.v2` via `saveOverrides`.
-- `extension/src/popup/components/FirmOverrideMini.tsx`
-  (single-firm keyword add/remove) — same key.
+- `extension/src/popup/components/FirmKeys.tsx`
+  (single-firm keyword removal) — same key.
 - `extension/src/popup/components/AddRuleInlinePopover.tsx`
   (per-tx popover in /review) — same key.
 
 None of these call `chargeOnce`. The popover's only side effect is
 persisting a rule.
 
+### The firm memory is a source of suggestions
+
+The AI proxy keeps the operator's own text → firm decisions in a local
+SQLite file (`ai-proxy/src/memory.ts`). A known text gets its firm as a
+suggestion in `/review`, exactly like an AI answer. The operator still
+has to select the record and click `Ücretlendir`.
+
+- Learning runs **after** a decision: a firm chosen in the dialog, or a
+  charge the server confirmed. It never starts, delays, blocks or repeats
+  a charge. If the proxy is closed, only a notice is shown.
+- Texts charged to Codec are not learned. A firm that joins the catalog
+  later would otherwise stay hidden behind Codec.
+- The file never holds the session id, phone numbers or any run of 7 or
+  more digits.
+- The one-click "Codec" buttons only move records to the Codec section.
+  They neither charge nor learn.
+- Its write surfaces are `StepMemory.tsx`, `FirmKeys.tsx` and the
+  `learn` helper in `StepReview.tsx`. None of them call `chargeOnce`.
+- The proxy listens on 127.0.0.1 only, because this list has no login.
+
 ## Rule 2 — No automatic charging of any kind
 
 The Codec fallback row exists because HAR-confirmed unmatched items have
 to land somewhere visible. **It is presented to the operator; it never
-auto-charges.** The user clicks "Tümünü ücretlendir" (or per-item
-"Ücretlendir") on the fallback row just like any other row.
+auto-charges.** The user selects records and clicks "Ücretlendir" in the
+Codec section just like in any other firm.
 
 There is no:
 

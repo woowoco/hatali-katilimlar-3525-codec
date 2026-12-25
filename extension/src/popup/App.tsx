@@ -15,6 +15,7 @@ import { StepSettings } from "./components/StepSettings.js";
 import { StepFetch } from "./components/StepFetch.js";
 import { StepAnalyze } from "./components/StepAnalyze.js";
 import { StepReview } from "./components/StepReview.js";
+import { StepMemory } from "./components/StepMemory.js";
 import { StepHistory } from "./components/StepHistory.js";
 import {
   EMPTY_SESSION,
@@ -24,13 +25,14 @@ import {
 } from "../lib/store.js";
 import type { Settings } from "../types.js";
 
-export type Step = "settings" | "fetch" | "analyze" | "review" | "history";
+export type Step = "settings" | "fetch" | "analyze" | "review" | "memory" | "history";
 
 export const STEP_ORDER: Step[] = [
   "settings",
   "fetch",
   "analyze",
   "review",
+  "memory",
   "history",
 ];
 
@@ -78,33 +80,32 @@ function RoutedStep({ path }: { path: Step }) {
       case "fetch":
         return (
           <StepEmpty
-            fromStep="settings"
             ctaPath="/settings"
             ctaLabel="Ayarlar"
-            title="Session bulunamadı"
-            hint="AI proxy'ye istek gönderebilmek için önce admin-panel session'ını bağlamalısın. Ayarlar sekmesinden otomatik bul veya HAR'dan al ile yükleyebilirsin."
+            title="Panel oturumu bağlı değil"
+            hint="Kayıtları çekebilmek için Ayarlar'dan admin panel oturumunu bağla."
           />
         );
       case "analyze":
         return (
           <StepEmpty
-            fromStep="fetch"
             ctaPath="/fetch"
             ctaLabel="Verileri Çek"
-            title="Önce müşteri listesini çek"
-            hint="AI'ın eşleştirme yapabilmesi için admin-panel'den müşteri ve 3525 short-code listesini çekmiş olmalısın."
+            title="Henüz veri yok"
+            hint="Analiz, firma listesi ve 3525 kayıtları üzerinde çalışır."
           />
         );
       case "review":
         return (
           <StepEmpty
-            fromStep="analyze"
             ctaPath="/analyze"
-            ctaLabel="AI ile Eşleştir"
-            title="Henüz AI önerisi yok"
-            hint="İncele sekmesi sadece AI'ın ürettiği eşleşmeleri gösterir. Önce Analiz sekmesinden bir çalışma tetikle."
+            ctaLabel="Analiz Et"
+            title="Henüz öneri yok"
+            hint="Bu ekran analiz sonuçlarını firma firma gösterir. Önce analizi çalıştır."
           />
         );
+      case "memory":
+        return <StepMemory />;
       case "history":
         // History always reachable (settings reachable) — no empty state.
         return <StepHistory />;
@@ -122,6 +123,8 @@ function RoutedStep({ path }: { path: Step }) {
       return <StepAnalyze />;
     case "review":
       return <StepReview />;
+    case "memory":
+      return <StepMemory />;
     case "history":
       return <StepHistory />;
   }
@@ -173,7 +176,7 @@ export function App() {
   }, []);
 
   const reachable = useMemo<Set<Step>>(() => {
-    const s = new Set<Step>(["settings", "history"]);
+    const s = new Set<Step>(["settings", "memory", "history"]);
     if (!settings) return s;
     if (settings.sessionId) s.add("fetch");
     if (session.items.length > 0) s.add("analyze");
@@ -211,6 +214,7 @@ export function App() {
             <Route path="/fetch" element={<RoutedStep path="fetch" />} />
             <Route path="/analyze" element={<RoutedStep path="analyze" />} />
             <Route path="/review" element={<RoutedStep path="review" />} />
+            <Route path="/memory" element={<RoutedStep path="memory" />} />
             <Route path="/history" element={<RoutedStep path="history" />} />
             <Route path="*" element={<Navigate to="/settings" replace />} />
           </Route>

@@ -1,6 +1,5 @@
 import { Outlet } from "react-router-dom";
 import { Sidebar } from "./Sidebar.js";
-import { Header } from "./Header.js";
 import type { Step, RouteCtx } from "../App.js";
 import type { Settings } from "../../types.js";
 import type { SessionState } from "../../lib/store.js";
@@ -15,7 +14,7 @@ interface Props {
 }
 
 /**
- * Persistent shell. Sidebar nav + top header + the routed page in main.
+ * Persistent shell. Sidebar nav + the routed page in main.
  * Routing lives in App.tsx; AppShell just provides the chrome around
  * the current route via <Outlet />. Shared state for the routed page
  * flows through Outlet context.
@@ -25,8 +24,7 @@ export function AppShell(props: Props) {
   const ctx: RouteCtx = { settings, setSettings, session, setSession, reachable };
   return (
     <div className="app-shell">
-      <Header session={session} settings={settings} />
-      <Sidebar reachable={reachable} settings={settings} version={version} />
+      <Sidebar reachable={reachable} session={session} settings={settings} version={version} />
 
       <main className="app-main">
         <div className="step-page">

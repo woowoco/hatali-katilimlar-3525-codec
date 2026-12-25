@@ -13,6 +13,12 @@ build/
 **/.env.local
 **/.env.*.local
 
+# Admin-panel captures hold a live session id and subscribers' phone numbers.
+*.har
+
+# Firm memory: the operator's decisions, with subscriber texts.
+ai-proxy/data/
+
 # Logs
 *.log
 npm-debug.log*

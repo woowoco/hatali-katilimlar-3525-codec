@@ -1,7 +1,6 @@
 import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useOutletContext } from "react-router-dom";
 import {
-  AlertTriangle,
   ListChecks,
   Square,
   CheckSquare,
@@ -9,15 +8,18 @@ import {
   Copy,
   X,
   Search,
-  MessageSquare,
   Zap,
-  ArrowRight,
+  ArrowRightLeft,
+  ChevronDown,
+  ChevronRight,
   BookPlus,
+  KeyRound,
 } from "lucide-react";
 import {
   buildKeywordRows,
   categorize,
   needsReview,
+  resolveFirmForTx,
   BULK_COPY_FORMATS,
   bulkCopyLabel,
   formatTxIdsForCopy,
@@ -27,10 +29,16 @@ import {
 } from "../../lib/ai.js";
 import { chargeOnce } from "../../lib/charger.js";
 import { loadSession, loadSettings, loadOverrides, reconcileReceipt, notePendingCharge, sessionLock, startPendingCharge, settlePendingCharge, pendingCharges, receiptKey, subscribeStorageKey, type PendingCharge, updateSession, type SessionState } from "../../lib/store.js";
+import { firmParts, searchDoc, searchMatcher, type SearchDoc } from "../../lib/firms.js";
+import { learnMatches, undoLearned, type LearnResult, type MemorySource } from "../../lib/memory.js";
 import type { ItemMatch, Customer, UnmatchedItem } from "../../types.js";
 import { CODEC_ACCOUNT_EU_ID, CODEC_ACCOUNT_NAME } from "../../types.js";
 import type { RouteCtx } from "../App.js";
-import { FirmOverrideMini } from "./FirmOverrideMini.js";
+import { FirmDialog } from "./FirmDialog.js";
+import { FirmKeys } from "./FirmKeys.js";
+import { keywordFinder, type FoundKeyword } from "../../lib/keyword.js";
+import { RowChunk } from "./RowChunk.js";
+import { useKeepPlace } from "./useKeepPlace.js";
 import { AddRuleInlinePopover } from "./AddRuleInlinePopover.js";
 import { useToast } from "./Toast.js";
 
@@ -38,19 +46,15 @@ const EMPTY_MATCHES: ItemMatch[] = [];
 
 type RowFilter = "all" | "high" | "medium" | "low" | "codec";
 
-// Keep the number of mounted rows per firm bounded as the operator navigates.
-const SECTION_PAGE_SIZE = 50;
-const FIRMS_PER_PAGE = 12;
+// Rows are drawn in blocks of this size, only near the visible area.
+const CHUNK_SIZE = 40;
+/** Firms named in the selection bar before it falls back to a count. */
+const FIRMS_IN_BAR = 4;
 
-function normalizeSearch(text: string): string {
-  return text.toLowerCase().normalize("NFD").replace(/\p{M}/gu, "").replaceAll("ı", "i");
-}
-
-// Inline style for the in-text "show more" / "show all" links next to
-// the section header. Used instead of a `ghost`/`link` class because
-// neither is currently defined in styles.css — the codebase uses bare
-// `ghost sm` for unrelated button affordances, so we keep pagination
-// affordances visually distinct (no border, accent underline).
+const CONFIDENCE_LABEL: Record<ItemMatch["confidence"], string> = { high: "Yüksek", medium: "Orta", low: "Düşük" };
+const FILTER_LABEL: Record<RowFilter, string> = {
+  all: "Tüm kayıtlar", high: "Güven: yüksek", medium: "Güven: orta", low: "Güven: düşük", codec: "Codec listesi",
+};
 
 // Stable empty Set used in place of `chargedSet` when calling
 // `buildKeywordRows`. We deliberately want buildKeywordRows to keep ALL
@@ -119,15 +123,16 @@ export function StepReview() {
 
   // Filtre toolbar'ı
   const [search, setSearch] = useState("");
-  const [firmPage, setFirmPage] = useState(0);
   const deferredSearch = useDeferredValue(search);
 
   // Tablo hücrelerinde msgContent kolonu göster/gizle (popup-scoped).
   const [showMsgContent, setShowMsgContent] = useState(true);
 
-  // Bulk reassign için hedef firma seçimi. "" = henüz seçilmedi. Apply
-  // butonu bu değer boşken disabled. Selection temizlenince reset edilir.
-  const [bulkFirmChoice, setBulkFirmChoice] = useState<string>("");
+  /** Records waiting for a choice in the firm dialog. */
+  const [picking, setPicking] = useState<number[] | null>(null);
+  // Undo runs seconds later from a toast and must see the latest session.
+  const sessionRef = useRef(session);
+  sessionRef.current = session;
 
   const itemsById = useMemo(() => {
     const m = new Map<number, UnmatchedItem>();
@@ -147,9 +152,11 @@ export function StepReview() {
     return () => { current = false; off(); };
   }, [settings.demoMode]);
   const sourceMatches = session.source === (settings.demoMode ? "demo" : "live");
-  const searchText = useMemo(() => new Map(session.items.map(item => [item.transactionId,
-    normalizeSearch([item.keyword1, item.keyword2, item.msgContent].join(" ")),
-  ])), [session.items]);
+  const searchDocs = useMemo(() => new Map(session.items.map(item => [item.transactionId, [
+    searchDoc("#" + item.transactionId),
+    searchDoc([item.keyword1, item.keyword2, item.msgContent].filter(Boolean).join(" ")),
+  ]])), [session.items]);
+  const searchHit = useMemo(() => searchMatcher(deferredSearch), [deferredSearch]);
   const chargedSet = useMemo(
     () => new Set([...session.chargedIds, ...pending.flatMap(p => p.ids)]),
     [session.chargedIds, pending],
@@ -201,6 +208,7 @@ export function StepReview() {
     matchesLen === 0 || !isHeavy ? "ready" : "skeleton",
   );
   const [rows, setRows] = useState<KeywordRow[]>([]);
+  const built = useRef(false);
 
   // --- Stage 1: buildKeywordRows, deferred -----------------------------
   // Owns its own cancel handle — no sharing with stage 2. Cleanups
@@ -229,8 +237,9 @@ export function StepReview() {
     // filtering happen downstream at visibleRows level. See comment above.
     const emptyCharged: ReadonlySet<number> = EMPTY_CHARGED;
 
-    // Light path: synchronous. No skeleton flash, no RAF cost.
-    if (!isHeavy) {
+    // Synchronous for small lists and after the first build. A skeleton on every
+    // assignment would remount the list and close what the operator opened.
+    if (!isHeavy || built.current) {
       const r = buildKeywordRows(matches, emptyCharged, {
         firmOverrides: session.firmOverrides,
         txFirmOverrides: session.txFirmOverrides,
@@ -262,6 +271,7 @@ export function StepReview() {
         txFirmOverrides: session.txFirmOverrides,
         });
         if (cancelled) return;
+        built.current = true;
         setRows(r);
         setPhase("ready");
       });
@@ -291,8 +301,8 @@ export function StepReview() {
    * the filter at this layer means the table re-derives "without these
    * N rows" instantly on each charge, with no skeleton flash.
    */
-  const visibleRows = useMemo(() => {
-    if (phase === "skeleton") return [];
+  const { visibleRows, hiddenByFilter } = useMemo(() => {
+    if (phase === "skeleton") return { visibleRows: [], hiddenByFilter: 0 };
     let r = rows;
 
     // Drop fully-charged rows: if every ItemMatch in a KeywordRow has
@@ -327,6 +337,24 @@ export function StepReview() {
         .filter((row) => row.matches.length > 0);
     }
 
+    if (searchHit) {
+      const firmDocs = new Map<string, SearchDoc>();
+      const firmDoc = (name: string | null) => {
+        const key = name ?? CODEC_ACCOUNT_NAME;
+        if (!firmDocs.has(key)) {
+          const { head, company } = firmParts(key);
+          firmDocs.set(key, searchDoc(head + " " + company));
+        }
+        return firmDocs.get(key);
+      };
+      r = r.flatMap(row => {
+        const hits = row.matches.filter(match => searchHit(...(searchDocs.get(match.transactionId) ?? []), firmDoc(
+          resolveFirmForTx(match.transactionId, row, session.firmOverrides, session.txFirmOverrides, match).accountName)));
+        return hits.length === 0 ? [] : [{ ...row, matches: hits }];
+      });
+    }
+    const beforeFilter = r.reduce((sum, row) => sum + row.matches.length, 0);
+
     if (filter === "codec") {
       r = r.filter((x) => x.group === "__codec_fallback__");
     } else if (filter !== "all") {
@@ -334,20 +362,8 @@ export function StepReview() {
         (x) => x.worstConfidence === filter && x.group !== "__codec_fallback__",
       );
     }
-
-    const q = normalizeSearch(deferredSearch.trim());
-    if (q && q !== "#") {
-      const idQuery = /^#?\d+$/.test(q) ? q.replace(/^#/, "") : null;
-      r = r.flatMap(row => {
-        if (idQuery === null && normalizeSearch(row.label + " " + row.group).includes(q)) return [row];
-        const hits = row.matches.filter(match => idQuery !== null
-          ? String(match.transactionId).includes(idQuery)
-          : searchText.get(match.transactionId)?.includes(q));
-        return hits.length === 0 ? [] : [{ ...row, matches: hits }];
-      });
-    }
-    return r;
-  }, [rows, filter, deferredSearch, phase, chargedSet, ignoredSet, searchText]);
+    return { visibleRows: r, hiddenByFilter: beforeFilter - r.reduce((sum, row) => sum + row.matches.length, 0) };
+  }, [rows, filter, searchHit, phase, chargedSet, ignoredSet, searchDocs, session.firmOverrides, session.txFirmOverrides]);
 
   // --- Stage 2: groupByFirm as a useMemo ----------------------------------
   // Synchronous. ~50ms for 700 rows is fast enough to take as a single
@@ -363,15 +379,16 @@ export function StepReview() {
       EMPTY_CHARGED,
     );
   }, [visibleRows, session.firmOverrides, session.txFirmOverrides, phase]);
-  const pageCount = Math.max(1, Math.ceil(groupedSections.length / FIRMS_PER_PAGE));
-  const activeFirmPage = Math.min(firmPage, pageCount - 1);
-  const pagedSections = useMemo(() => {
-    const first = activeFirmPage * FIRMS_PER_PAGE;
-    return groupedSections.slice(first, first + FIRMS_PER_PAGE);
-  }, [groupedSections, activeFirmPage]);
-  const firmSections = useMemo(() => pagedSections.map(section => ({
+  const firmSections = useMemo(() => groupedSections.map(section => ({
     ...section, selectedCount: section.items.reduce((n, i) => n + Number(selected.has(i.transactionId)), 0),
-  })), [pagedSections, selected]);
+  })), [groupedSections, selected]);
+  const selectedFirms = firmSections.filter(section => section.selectedCount > 0);
+
+  const listRef = useRef<HTMLDivElement>(null);
+  const firmKeys = useMemo(() => groupedSections.map(section => section.firmKey), [groupedSections]);
+  useKeepPlace(listRef, firmKeys, filter + deferredSearch);
+  const goToFirm = (firmKey: string) =>
+    listRef.current?.querySelector(`[data-firm-key="${firmKey}"]`)?.scrollIntoView();
 
   // --- Seçim yardımcıları -------------------------------------------------
 
@@ -397,7 +414,7 @@ export function StepReview() {
     const toIndex = new Map<number, number>();
     const toTxId = new Map<number, number>();
     let i = 0;
-    for (const section of pagedSections) {
+    for (const section of groupedSections) {
       for (const item of section.items) {
         toIndex.set(item.transactionId, i);
         toTxId.set(i, item.transactionId);
@@ -405,7 +422,7 @@ export function StepReview() {
       }
     }
     return { toIndex, toTxId, size: i };
-  }, [pagedSections]);
+  }, [groupedSections]);
 
   /**
    * Tek txId toggle + range selection. Event modifier'ları:
@@ -487,144 +504,102 @@ export function StepReview() {
     // Anchor da sıfırlansın — sonraki shift+click eski anchor'dan yanlış
     // range seçmesin.
     setAnchor(null);
-    // Reset the bulk-reassign target so the picker doesn't carry over a
-    // stale firm into the next selection.
-    setBulkFirmChoice("");
   };
 
   // --- Reassign + charge ----------------------------------------------------
 
   /**
-   * Per-tx reassign. Yeni session.txFirmOverrides kaydı yaratır/siler.
-   * "Codec" seçilirse reassign KALDIRILIR (varsayılan Codec fallback'e
-   * düşsün). Section'ın kendisi de reassign sonrası otomatik olarak
-   * `groupByFirm`'in bir sonraki render'ında yeni section'a taşınır.
+   * Kararı yerel firma hafızasına yaz. Ücretlendirme akışından bağımsızdır:
+   * hafızaya ulaşılamazsa yalnız uyarı gösterilir.
    */
-  const setTxFirm = async (selection: number | number[], accountEuId: string) => {
-    const ids = new Set(typeof selection === "number" ? [selection] : selection);
-    const customer = customersById.get(accountEuId);
-    // Codec fallback is a fixed HAR-derived UUID — there's no customer
-    // record for it. The override must SET CODEC_ACCOUNT_EU_ID, not
-    // delete the entry (deleting would fall back to the AI's original
-    // suggestion, defeating the reassign).
-    const accountName =
-      accountEuId === CODEC_ACCOUNT_EU_ID
-        ? CODEC_ACCOUNT_NAME
-        : (customer?.name ?? null);
-    const nextOverrides = { ...session.txFirmOverrides };
-    for (const id of ids) nextOverrides[id] = { accountEuId, accountName };
-    const next: SessionState = { ...session, txFirmOverrides: nextOverrides };
-    // Reassign tamamlandığında txId farklı section'a taşınır; selection
-    // artık eski section'a ait olduğu için operatör için anlamsız.
-    // Hemen temizle ki toolbar sayaç güncellensin ve eski section'da
-    // "seçili" rozeti kalmasın.
-    setSelected((cur) => {
-      return new Set([...cur].filter(id => !ids.has(id)));
-    });
-    setSession(next);
+  const learn = async (ids: readonly number[], accountEuId: string, accountName: string, source: MemorySource): Promise<LearnResult | null> => {
+    const items = ids.flatMap(id => itemsById.get(id) ?? []);
+    if (settings.demoMode || !items.length) return null;
     try {
-      setSession(await updateSession(session, { txFirmOverrides: next.txFirmOverrides }));
+      return await learnMatches(settings.proxyUrl, items, accountEuId, accountName, source);
     } catch (err) {
-      // Persist başarısızsa UI'ı geri al; operatör reassign uygulandı sanıp
-      // charge ederse yanlış firmaya gidebilir.
-      setSession(session);
-      toast.push(
-        `txId reassign kaydedilemedi: ${err instanceof Error ? err.message : String(err)}`,
-        "error",
-      );
+      toast.push(`Karar hafızaya yazılamadı. ${err instanceof Error ? err.message : String(err)}`, "error");
+      return null;
+    }
+  };
+
+  const undoLearning = async (learned: LearnResult | null) => {
+    if (learned?.changes.length) await undoLearned(settings.proxyUrl, learned.changes);
+  };
+
+  /**
+   * Başarılı gönderim, firmanın onayıdır. Codec'e gönderilen metinler
+   * öğrenilmez: firması kataloğa sonradan eklenirse Codec'e yapışıp kalırdı.
+   */
+  const learnCharged = async (ids: readonly number[], accountEuId: string, accountName: string | undefined) => {
+    if (accountEuId === CODEC_ACCOUNT_EU_ID || !accountName) return;
+    const learned = await learn(ids, accountEuId, accountName, "approved");
+    if (learned?.changes.length) {
+      toast.push(`${learned.changes.length} yeni metin ${firmParts(accountName).head} hafızasına eklendi.`, "info", {
+        label: "Hafızadan çıkar",
+        run: () => undoLearning(learned).catch(err => toast.push(String((err as Error).message), "error")),
+      });
     }
   };
 
   /**
-   * Toplu reassign: seçili tüm txId'leri tek firmaya yönlendir.
-   * Per-tx `setTxFirm` mantığının batched versiyonu — tek `setSession` +
-   * tek `saveSession` çağrısı, N kez yerine. Selection korunur (charge
-   * için), kullanıcı isterse "Temizle" ile sıfırlar.
-   *
-   * Hard rule: bu fonksiyon YALNIZCA toolbar'daki "Uygula" butonunun
-   * onClick'inden çağrılır. `chargeOnce` çağırmaz, sadece
-   * `txFirmOverrides` map'ini günceller — yani seçili txId'lerin
-   * POST'a gönderilmesi için ayrıca bir section "Ücretlendir" tıklaması
-   * gerekir (mevcut güvenlik akışı bozulmaz).
-   *
-   * Edge cases:
-   * - Hedef firma seçilmemişse no-op (buton zaten disabled ama defense).
-   * - Selection boşsa no-op.
-   * - Hedef zaten tüm seçili txId'lerin firmasıysa no-op (gereksiz
-   *   storage write'tan kaçınır).
+   * Kayıtları seçilen firmaya taşı (`txFirmOverrides`) ve istenirse metni
+   * öğren. `chargeOnce` çağırmaz; gönderim için ayrıca firmanın
+   * "Ücretlendir" butonuna basmak gerekir. Codec seçimi de açık bir kayıttır,
+   * silinirse kayıt eski öneriye dönerdi.
    */
-  const applyBulkReassign = async () => {
-    if (!bulkFirmChoice || selected.size === 0) return;
-    const customer = customersById.get(bulkFirmChoice);
-    const accountName =
-      bulkFirmChoice === CODEC_ACCOUNT_EU_ID
-        ? CODEC_ACCOUNT_NAME
-        : (customer?.name ?? null);
-
-    // Hızlı no-op kontrolü: seçili txId'lerin hepsi zaten hedef
-    // firmadaysa gereksiz yere session/storage yazma.
-    const allAlreadyTarget = Array.from(selected).every((txId) => {
-      const cur = session.txFirmOverrides[txId];
-      if (cur) return cur.accountEuId === bulkFirmChoice;
-      // txFirmOverride yoksa resolveFirmForTx çağrısı yapmadan
-      // basitleştirme: "any" — burada edge case ama büyük runlarda
-      // pratik olarak sık karşılaşılmaz (operator zaten seçip tıklıyor).
-      return false;
-    });
-    if (allAlreadyTarget) {
-      toast.push(
-        `Seçili ${selected.size} txId zaten "${accountName ?? "?"}" firmasında — değişiklik yok`,
-        "info",
-      );
-      setBulkFirmChoice("");
-      return;
-    }
-
-    // Snapshot selected count for the toast (clearSelection wipes the
-    // Set, so we need the count BEFORE we touch state).
-    const count = selected.size;
-
-    // Tek immutable güncelleme: önceki txFirmOverrides kopyala, seçili
-    // txId'lerin üstüne yeni {accountEuId, accountName} yaz.
-    const nextOverrides = { ...session.txFirmOverrides };
-    for (const txId of selected) {
-      nextOverrides[txId] = { accountEuId: bulkFirmChoice, accountName };
-    }
-    const next: SessionState = { ...session, txFirmOverrides: nextOverrides };
-    // Persist başarısız olursa selection'ı geri alabilmek için snapshot.
+  const assignFirm = async (selection: readonly number[], accountEuId: string, remember: boolean) => {
+    const ids = new Set(selection);
+    const accountName = accountEuId === CODEC_ACCOUNT_EU_ID
+      ? CODEC_ACCOUNT_NAME : (customersById.get(accountEuId)?.name ?? null);
+    const before = session.txFirmOverrides;
+    const nextOverrides = { ...before };
+    for (const id of ids) nextOverrides[id] = { accountEuId, accountName };
+    // Taşınan kayıtlar eski firmada seçili kalmasın.
     const prevSelected = selected;
-    // Reassign tamamlandığında txId'ler yeni section'a taşınır; eski
-    // section'daki selection anlamsız kalır. Hemen temizle ki:
-    //  - toolbar sayaç düşsün
-    //  - eski section'larda "seçili" rozeti kalmasın
-    //  - operatör yanlışlıkla eski selection üzerinden charge etmesin
-    setSelected(new Set());
+    setSelected((cur) => new Set([...cur].filter(id => !ids.has(id))));
     setAnchor(null);
-    setSession(next);
-    // Toolbar'ı da kapat ki operatör ikinci kez reassign tetiklemesin.
-    setBulkFirmChoice("");
-
+    setSession({ ...session, txFirmOverrides: nextOverrides });
     try {
-      setSession(await updateSession(session, { txFirmOverrides: next.txFirmOverrides }));
-      toast.push(
-        `${count} txId "${accountName ?? "?"}" firmasına yönlendirildi`,
-        "success",
-      );
+      setSession(await updateSession(session, { txFirmOverrides: nextOverrides }));
     } catch (err) {
-      // Persist başarısızsa UI'ı TAMAMEN geri al — selection dahil.
-      // Yoksa operatör reassign uygulandı sanıp eski selection üzerinden
+      // Persist başarısızsa UI'ı geri al; operatör taşıma uygulandı sanıp
       // charge ederse yanlış firmaya gidebilir.
       setSession(session);
       setSelected(prevSelected);
-      toast.push(
-        `Toplu reassign kaydedilemedi: ${err instanceof Error ? err.message : String(err)}`,
-        "error",
-      );
+      toast.push(`Firma değiştirilemedi: ${err instanceof Error ? err.message : String(err)}`, "error");
+      return;
     }
+    const learned = remember ? await learn([...ids], accountEuId, accountName ?? "", "corrected") : null;
+    const undo = async () => {
+      try {
+        const current = sessionRef.current;
+        const restored = { ...current.txFirmOverrides };
+        for (const id of ids) {
+          // Gönderilmiş veya sonradan yeniden taşınmış kayda dokunma.
+          if (current.chargedIds.includes(id) || restored[id]?.accountEuId !== accountEuId) continue;
+          if (before[id]) restored[id] = before[id];
+          else delete restored[id];
+        }
+        setSession(await updateSession(current, { txFirmOverrides: restored }));
+        await undoLearning(learned);
+      } catch (err) {
+        toast.push(`Geri alınamadı: ${err instanceof Error ? err.message : String(err)}`, "error");
+      }
+    };
+    const known = learned ? learned.changes.length + learned.confirmed : 0;
+    toast.push(`${ids.size} kayıt ${firmParts(accountName).head} firmasına taşındı${known ? " ve hafızaya yazıldı" : ""}.`,
+      "success", { label: "Geri al", run: undo });
   };
 
   /**
-   * Section'ın footer'ındaki "Ücretlendir" butonu. Cross-firm bulaşma
+   * Tek tıkla Codec: pencere açılmaz, metin hafızaya yazılmaz. Firması
+   * bulunamayan kaydın metni öğrenilirse ileride hep Codec'te kalırdı.
+   */
+  const assignCodec = (ids: readonly number[]) => void assignFirm(ids, CODEC_ACCOUNT_EU_ID, false);
+
+  /**
+   * Firma başlığındaki "Ücretlendir" butonu. Cross-firm bulaşma
    * savunmasının 2. katmanı burada:
    *
    *   1. POST'a gönderilecek HER txId'i `resolveFirmForTx` ile yeniden
@@ -707,6 +682,7 @@ export function StepReview() {
               ? { ...view, chargedIds: [...new Set([...view.chargedIds, ...receipt.ids])] }
               : view);
             toast.push(receipt.ids.length + " işlem ücretlendirildi.", "success");
+            void learnCharged(receipt.ids, firmId, customer?.name);
           } finally {
             setSendingFirm(null);
           }
@@ -736,7 +712,7 @@ export function StepReview() {
     } catch (err) {
       setSession(session);
       toast.push(
-        `txId kaldırılamadı: ${err instanceof Error ? err.message : String(err)}`,
+        `Kayıt listeden kaldırılamadı: ${err instanceof Error ? err.message : String(err)}`,
         "error",
       );
     }
@@ -769,18 +745,18 @@ export function StepReview() {
     sectionLabel: string,
   ) => {
     if (ids.length === 0) {
-      toast.push("Kopyalanacak seçili txId yok", "error");
+      toast.push("Kopyalanacak seçili kayıt yok", "error");
       return;
     }
     const text = formatTxIdsForCopy(ids, format);
     if (text === null) {
-      toast.push("Kopyalanacak seçili txId yok", "error");
+      toast.push("Kopyalanacak seçili kayıt yok", "error");
       return;
     }
     try {
       await navigator.clipboard.writeText(text);
       toast.push(
-        `${sectionLabel}: ${ids.length} txId ${bulkCopyLabel(format)} formatında kopyalandı`,
+        `${sectionLabel}: ${ids.length} işlem numarası ${bulkCopyLabel(format)} biçiminde kopyalandı`,
         "success",
       );
     } catch (err) {
@@ -801,6 +777,7 @@ export function StepReview() {
       await navigator.locks.request(chargeLock(receipt.accountEuId), { ifAvailable: true }, async lock => {
         if (!lock) throw new Error("Bu firmanın gönderimi sürüyor.");
         setSession(await reconcileReceipt(settings.demoMode, receipt, succeeded));
+        if (succeeded) void learnCharged(receipt.ids, receipt.accountEuId, customersById.get(receipt.accountEuId)?.name);
       });
     } catch (err) { setError(String(err)); }
   };
@@ -819,22 +796,36 @@ export function StepReview() {
     } catch (err) { setError(String(err)); }
   };
 
-  const firmLabel = (accountId: string) => accountId === CODEC_ACCOUNT_EU_ID
-    ? CODEC_ACCOUNT_NAME : customersById.get(accountId)?.name.split(" ---- ")[0] ?? "Firma " + accountId.slice(0, 8);
+  const findKeyword = useMemo(() => keywordFinder(session.customers), [session.customers]);
 
-  const totalItems = rows.reduce((sum, r) => sum + r.matches.length, 0);
-  const chargedTotal = session.chargedIds.length;
+  const firmLabel = (accountId: string) => accountId === CODEC_ACCOUNT_EU_ID
+    ? CODEC_ACCOUNT_NAME : customersById.has(accountId) ? firmParts(customersById.get(accountId)!.name).head : "Firma " + accountId.slice(0, 8);
+
+  const visibleCount = groupedSections.reduce((sum, section) => sum + section.items.length, 0);
   const selectedTotal = selected.size;
-  const [editUnresolved, setEditUnresolved] = useState<number | null>(null);
   const [reviewLimit, setReviewLimit] = useState(15);
   const [manualSearch, setManualSearch] = useState("");
   const [localRetry, setLocalRetry] = useState(false);
   const unresolved = matches.filter(m => m && needsReview(m) && !session.txFirmOverrides[m.transactionId] &&
     !chargedSet.has(m.transactionId) && !ignoredSet.has(m.transactionId));
-  const manualQuery = normalizeSearch(manualSearch.trim()).replace(/^#/, "");
-  const manualRows = manualQuery ? unresolved.filter(match =>
-    String(match.transactionId).includes(manualQuery) || searchText.get(match.transactionId)?.includes(manualQuery),
-  ) : unresolved;
+  const manualHit = searchMatcher(manualSearch);
+  const manualRows = manualHit
+    ? unresolved.filter(match => manualHit(...(searchDocs.get(match.transactionId) ?? []))) : unresolved;
+  const [manualOpen, setManualOpen] = useState(false);
+  const manualRef = useRef<HTMLDetailsElement>(null);
+
+  // Records that fit the search but are not in the firm list below.
+  const countHits = (ids: Iterable<number>) => searchHit
+    ? [...ids].filter(id => searchHit(...(searchDocs.get(id) ?? []))).length : 0;
+  const waitingHits = countHits(unresolved.map(match => match.transactionId));
+  const sentHits = countHits(chargedSet);
+  const removedHits = countHits([...ignoredSet].filter(id => !chargedSet.has(id)));
+  const showWaitingHits = () => {
+    setManualSearch(search);
+    setReviewLimit(15);
+    setManualOpen(true);
+    requestAnimationFrame(() => manualRef.current?.scrollIntoView?.());
+  };
 
   const manualGroups = new Map<string, ItemMatch[]>();
   for (const match of manualRows) {
@@ -873,15 +864,14 @@ export function StepReview() {
 
   return (
     <div className="section review-page">
-      <h2>İncele & Ücretlendir</h2>
-      <p className="muted" style={{ fontSize: 11, marginTop: 0 }}>
-        AI'ın önerileri firma düzeyinde gruplanır — her firmanın tüm txId'leri
-        tek tabloda görünür. Satır başındaki dropdown ile bir txId'i başka bir
-        firmaya yönlendirebilirsin. <strong>Sarı butonlara basmadıkça hiçbir
-        istek gitmez.</strong>
+      <h2>İncele ve Ücretlendir</h2>
+      <p className="page-intro">
+        {groupedSections.length.toLocaleString("tr-TR")} firmada {visibleCount.toLocaleString("tr-TR")} kayıt bekliyor,{" "}
+        {session.chargedIds.length.toLocaleString("tr-TR")} kayıt gönderildi. Bir firmanın Ücretlendir butonuna basmadan hiçbir kayıt gönderilmez.
       </p>
 
-      {!sourceMatches && <p role="alert">Veri kaynağını doğrulamak için seçili modda listeyi yeniden çekin. Ücretlendirme kapalı.</p>}
+      {!sourceMatches && <div className="notice notice--danger" role="alert">Bu liste seçili moda ait değil, ücretlendirme kapalı. Listeyi yeniden çek.</div>}
+      {error && <div className="notice notice--danger" role="alert">{error}</div>}
       {(pending.length > 0 || busyFirms.size > 0 || chargeFailure) && (
         <section className="review-charge-panel" aria-labelledby="review-charge-heading">
           <header className="review-charge-panel__header">
@@ -898,7 +888,7 @@ export function StepReview() {
               const status = active ? (sendingFirm === receipt.accountEuId ? "Gönderiliyor" : "Sırada")
                 : waiting ? "Gönderim başlamadı" : receipt.confirmed ? "Sunucu onayladı" : "Sonuç doğrulanamadı";
               const detail = receipt.detail ?? (active ? (waiting ? "Önceki gönderim tamamlanınca bu istek gönderilecek." : "Sunucu yanıtı bekleniyor.")
-                : waiting ? "Bu istek sıradayken Review kapanmış veya gönderim kesilmiş olabilir."
+                : waiting ? "Bu istek sıradayken bu ekran kapanmış veya gönderim kesilmiş olabilir."
                 : receipt.confirmed ? "Ücretlendirme başarılı. Bu cihazdaki işlem kaydı tamamlanmadı."
                 : "Sunucudan kesin sonuç alınamadı. Yeniden göndermeden önce panelden işlem durumunu kontrol et.");
               return (
@@ -931,13 +921,16 @@ export function StepReview() {
         </section>
       )}
       {unresolved.length > 0 && session.model !== null && session.model !== "yerel" && (
-        <div className="manual-review__toolbar">
-          <span className="muted">{unresolved.length} kayıt için model kararı bekleniyor.</span>
+        <div className="notice">
+          <span>{unresolved.length} kayıt için model kararı bekleniyor.</span>
           <Link to="/analyze">Eksik analizi tamamla</Link>
         </div>
       )}
-      {unresolved.length > 0 && (session.model === null || session.model === "yerel") && (
-        <details className="manual-review">
+      {unresolved.length > 0 && (manualOpen || session.model === null || session.model === "yerel") && (
+        <details className="manual-review" ref={manualRef} open={manualOpen} onToggle={event => {
+          // Toggle events of the details inside the table bubble in React.
+          if (event.target === event.currentTarget) setManualOpen(event.currentTarget.open);
+        }}>
           <summary className="manual-review__heading">Manuel inceleme <span>{unresolved.length} kayıt</span></summary>
           <div className="manual-review__toolbar">
             <input type="search" aria-label="Manuel incelemede ara" placeholder="İşlem no veya anahtar kelime ara"
@@ -978,17 +971,7 @@ export function StepReview() {
                           </span>)}
                         </td>
                         <td>
-                          {editUnresolved === match.transactionId ? (
-                            <select autoFocus defaultValue="" aria-label="Manuel firma"
-                              onChange={event => {
-                                if (event.target.value) void setTxFirm(group.map(entry => entry.transactionId), event.target.value);
-                                setEditUnresolved(null);
-                              }}>
-                              <option value="">Firma seçin</option><option value={CODEC_ACCOUNT_EU_ID}>Codec</option>
-                              {Array.from(customersById.values()).filter(customer => customer.acntEuId !== CODEC_ACCOUNT_EU_ID).map(customer =>
-                                <option key={customer.acntEuId} value={customer.acntEuId}>{customer.name}</option>)}
-                            </select>
-                          ) : <button className="ghost sm" onClick={() => setEditUnresolved(match.transactionId)}>{group.length > 1 ? group.length + " işleme firma seç" : "Firma seç"}</button>}
+                          <button className="sm" onClick={() => setPicking(group.map(entry => entry.transactionId))}>{group.length > 1 ? group.length + " işleme firma seç" : "Firma seç"}</button>
                         </td>
                       </tr>
                     );
@@ -1001,165 +984,63 @@ export function StepReview() {
           )}
         </details>
       )}
-      <div className="summary">
-        <div>
-          <div className="num">{groupedSections.length.toLocaleString("tr-TR")}</div>
-          <div className="lbl">firma</div>
+      <div className="filter-bar review-toolbar">
+        <div className="search-field toolbar-search">
+          <Search size={14} />
+          <input type="text" aria-label="Kayıtlarda ara" placeholder="Metin, firma veya işlem no ara" value={search} spellCheck={false}
+            onChange={(e) => setSearch(e.target.value)} />
+          {search && <button className="icon" aria-label="Aramayı temizle" onClick={() => setSearch("")}><X size={14} /></button>}
         </div>
-        <div>
-          <div className="num">{totalItems.toLocaleString("tr-TR")}</div>
-          <div className="lbl">bekleyen kayıt</div>
-        </div>
-        <div>
-          <div className="num" style={{ color: "var(--success)" }}>
-            {chargedTotal.toLocaleString("tr-TR")}
-          </div>
-          <div className="lbl">gönderildi</div>
-        </div>
-        {selectedTotal > 0 && (
-          <div>
-            <div className="num" style={{ color: "var(--accent)" }}>
-              {selectedTotal.toLocaleString("tr-TR")}
-            </div>
-            <div className="lbl">seçili</div>
-            <button
-              className="ghost sm"
-              onClick={clearSelection}
-              title="Seçimi temizle"
-              style={{ marginTop: 2 }}
-            >
-              <X size={10} /> temizle
-            </button>
-          </div>
+        <select aria-label="Kayıt filtresi" value={filter} onChange={(e) => setFilter(e.target.value as RowFilter)}>
+          {Object.entries(FILTER_LABEL).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+        </select>
+        {firmSections.length > 1 && (
+          <select aria-label="Firmaya git" value="" onChange={(e) => goToFirm(e.target.value)}>
+            <option value="" disabled hidden>Firmaya git</option>
+            {firmSections.map(({ firmKey, accountName, items }) => (
+              <option key={firmKey} value={firmKey}>{firmParts(accountName).head} ({items.length})</option>
+            ))}
+          </select>
         )}
+        <label className="check">
+          <input type="checkbox" checked={showMsgContent} onChange={(e) => setShowMsgContent(e.target.checked)} /> Mesajı göster
+        </label>
       </div>
 
-      {error && (
-        <div className="errors" style={{ marginTop: 0, marginBottom: 10 }}>
-          <div className="err">
-            <AlertTriangle size={11} style={{ verticalAlign: "middle" }} /> {error}
-          </div>
-        </div>
+      {picking && (
+        <FirmDialog
+          title={picking.length > 1 ? picking.length + " kaydın firması" : "Kaydın firması"}
+          detail={picking.slice(0, 3).map(id => itemsById.get(id)).flatMap(item => item
+            ? [[item.keyword1, item.keyword2, item.msgContent].filter(Boolean).join(" ").slice(0, 80)] : []).join(" · ")}
+          customers={session.customers}
+          canRemember={!settings.demoMode}
+          onClose={() => setPicking(null)}
+          onPick={(firm, remember) => { setPicking(null); void assignFirm(picking, firm.id, remember); }}
+        />
       )}
 
-      <div className="review-toolbar">
-        <div className="toolbar-row toolbar-filters">
-          {(["all", "high", "medium", "low", "codec"] as RowFilter[]).map((f) => (
-            <button
-              key={f}
-              onClick={() => { setFilter(f); setFirmPage(0); }}
-              className={filter === f ? "primary" : ""}
-            >
-              {f === "all"
-                ? "Tümü"
-                : f === "high"
-                  ? "Yüksek"
-                  : f === "medium"
-                    ? "Orta"
-                    : f === "low"
-                      ? "Düşük"
-                      : "Codec"}
-            </button>
-          ))}
-          <button
-            onClick={() => setShowMsgContent((v) => !v)}
-            className={showMsgContent ? "primary" : ""}
-            title={
-              showMsgContent ? "msgContent sütununu gizle" : "msgContent sütununu göster"
-            }
-          >
-            <MessageSquare size={11} />
-            Msg içeriği
-          </button>
+      {searchHit && phase === "ready" && (hiddenByFilter > 0 || waitingHits > 0 || sentHits > 0 || removedHits > 0) && (
+        <div className="notice search-elsewhere" role="status">
+          <span>Aramaya uyan başka kayıtlar da var:</span>
+          {hiddenByFilter > 0 && <button className="link" onClick={() => setFilter("all")}>{hiddenByFilter} kayıt filtre yüzünden gizli, filtreyi kaldır</button>}
+          {waitingHits > 0 && <button className="link" onClick={showWaitingHits}>{waitingHits} kayıt firma kararı bekliyor, göster</button>}
+          {sentHits > 0 && <span>{sentHits} kayıt gönderilmiş</span>}
+          {removedHits > 0 && <span>{removedHits} kayıt listeden kaldırılmış</span>}
         </div>
-        <div className="toolbar-row toolbar-search">
-          <Search size={11} style={{ verticalAlign: "middle" }} />
-          <input
-            type="text"
-            placeholder="Ara: keyword, #txId, …"
-            value={search}
-            onChange={(e) => { setSearch(e.target.value); setFirmPage(0); }}
-            spellCheck={false}
-          />
-          {search !== deferredSearch && (
-            <span className="muted" aria-live="polite">
-              Aranıyor…
-            </span>
-          )}
-          {search && (
-            <button onClick={() => { setSearch(""); setFirmPage(0); }} className="ghost" title="Temizle">
-              <X size={10} />
-            </button>
-          )}
-        </div>
-        {selectedTotal > 0 && (
-          <div
-            className="toolbar-row toolbar-bulk"
-            role="region"
-            aria-label="Toplu firm yönlendirme"
-          >
-            <span className="toolbar-bulk__count">
-              <CheckSquare size={11} color="var(--accent)" />
-              <strong>{selectedTotal}</strong> tx seçili
-            </span>
-            <select
-              className="toolbar-bulk__firm"
-              value={bulkFirmChoice}
-              onChange={(e) => setBulkFirmChoice(e.target.value)}
-              title="Seçili txId'leri yönlendirmek istediğin firma"
-              aria-label="Hedef firma"
-            >
-              <option value="">Hedef firma seç…</option>
-              <option value={CODEC_ACCOUNT_EU_ID}>Codec (fallback)</option>
-              {session.customers.map((c) => (
-                <option key={c.acntEuId} value={c.acntEuId}>
-                  {c.name}
-                </option>
-              ))}
-            </select>
-            <button
-              className="primary sm"
-              disabled={!bulkFirmChoice}
-              onClick={applyBulkReassign}
-              title={`Seçili ${selectedTotal} txId'i seçili firmaya yönlendir (charge etmez)`}
-            >
-              <ArrowRight size={11} />
-              Yönlendir
-            </button>
-            <button
-              className="ghost sm"
-              onClick={() => {
-                clearSelection();
-                setBulkFirmChoice("");
-              }}
-              title="Seçimi temizle"
-            >
-              <X size={10} />
-              Temizle
-            </button>
-          </div>
-        )}
-      </div>
+      )}
 
       {phase === "skeleton" ? (
         <ReviewSkeleton matchesHint={matchesLen} />
       ) : firmSections.length === 0 ? (
         <div className="empty">
           <ListChecks size={32} className="icon" />
-          <div className="title">Bu filtreyle eşleşen firma yok</div>
+          <div className="title">Gösterilecek kayıt yok</div>
           <div className="hint">
-            Filtreyi değiştir veya Analiz sekmesinden yeni bir çalışma tetikle.
+            Filtreyi veya aramayı değiştir.
           </div>
         </div>
       ) : (
-        <div className="review-table">
-          {pageCount > 1 && (
-            <nav className="footer-actions" aria-label="Firma sayfaları">
-              <button className="ghost sm" disabled={activeFirmPage === 0} onClick={() => { setFirmPage(activeFirmPage - 1); setAnchor(null); }}>Önceki firmalar</button>
-              <span className="muted">{activeFirmPage + 1} / {pageCount}</span>
-              <button className="ghost sm" disabled={activeFirmPage + 1 === pageCount} onClick={() => { setFirmPage(activeFirmPage + 1); setAnchor(null); }}>Sonraki firmalar</button>
-            </nav>
-          )}
+        <div className="review-table" ref={listRef}>
           {firmSections.map((section) => (
             <FirmSectionView
               key={section.firmKey}
@@ -1170,13 +1051,18 @@ export function StepReview() {
               chargeDisabled={busyFirms.has(section.accountEuId) || !sourceMatches}
               sending={sendingFirm === section.accountEuId}
               showMsgContent={showMsgContent}
+              searching={searchHit !== null}
+              findKeyword={findKeyword}
               onToggle={toggleTx}
               onToggleSectionAll={toggleSectionAll}
               onCharge={(ids) => chargeFirm(section, ids)}
-              onSetTxFirm={setTxFirm}
+              proxyUrl={settings.proxyUrl}
+              memoryReadOnly={settings.demoMode}
+              onPickFirm={(txId) => setPicking([txId])}
+              onCodec={(txId) => assignCodec([txId])}
               onCopy={copySingle}
               onBulkCopy={(ids, fmt) =>
-                copySelection(ids, fmt, section.accountName ?? "?")
+                copySelection(ids, fmt, firmParts(section.accountName).head)
               }
               onRemove={removeTxId}
             />
@@ -1184,13 +1070,22 @@ export function StepReview() {
         </div>
       )}
 
-      <div className="muted" style={{ marginTop: 16, fontSize: 11 }}>
-        🛡️ <strong>Güvenlik:</strong> AI hiçbir zaman otomatik POST atmaz.
-        Ücretlendir butonu <em>sen tıklayana kadar</em> hiçbir şey göndermez.
-        Charge anında her txId yeniden çözümlenir — reassign edilmiş txId'ler
-        "dropped" sayılır, asla yanlış firmaya gönderilmez. Gönderilen her
-        istek Geçmiş sekmesinde audit log'a yazılır.
-      </div>
+      {selectedTotal > 0 && (
+        <div className="selection-bar" role="region" aria-label="Seçili kayıtlar">
+          <strong>{selectedTotal.toLocaleString("tr-TR")} kayıt seçili</strong>
+          {selectedFirms.length <= FIRMS_IN_BAR ? selectedFirms.map(({ firmKey, accountName, selectedCount }) => (
+            <button key={firmKey} className="link" title="Bu firmaya git" onClick={() => goToFirm(firmKey)}>
+              {firmParts(accountName).head} ({selectedCount})
+            </button>
+          )) : <span>{selectedFirms.length} firmada</span>}
+          <button onClick={() => setPicking([...selected])}><ArrowRightLeft size={14} /> Firmasını değiştir</button>
+          {selectedFirms.some(({ accountEuId }) => accountEuId !== CODEC_ACCOUNT_EU_ID) && (
+            <button title="Seçili kayıtları Codec'e taşı, ücretlendirme yapılmaz" onClick={() => assignCodec([...selected])}>Codec'e ata</button>
+          )}
+          <button className="ghost" onClick={clearSelection}>Seçimi kaldır</button>
+        </div>
+      )}
+
     </div>
   );
 }
@@ -1205,6 +1100,10 @@ interface FirmSectionViewProps {
   chargeDisabled: boolean;
   sending: boolean;
   showMsgContent: boolean;
+  /** Shows every hit: collapsed firms open and messages are not cut. */
+  searching: boolean;
+  /** Names the account's keyword that a record was assigned by. */
+  findKeyword: ReturnType<typeof keywordFinder>;
   /**
    * Toggle a single txId. Optional event param drives shift+click
    * range selection at the parent (see StepReview.toggleTx).
@@ -1215,17 +1114,21 @@ interface FirmSectionViewProps {
   ) => void;
   onToggleSectionAll: (ids: number[]) => void;
   onCharge: (ids: number[]) => void | Promise<void>;
-  onSetTxFirm: (txId: number, accountEuId: string) => void | Promise<void>;
+  onPickFirm: (txId: number) => void;
+  /** Moves the record to Codec without opening the dialog. Charges nothing. */
+  onCodec: (txId: number) => void;
+  proxyUrl: string;
+  memoryReadOnly: boolean;
   onCopy: (txId: number) => void | Promise<void>;
   onBulkCopy: (ids: number[], format: BulkCopyFormat) => void | Promise<void>;
   onRemove: (txId: number) => void | Promise<void>;
 }
 
 /**
- * Bir firma = bir section. İçinde tüm txId'ler düz tabloda, satır başına
- * inline reassign dropdown'ı, footer'da "Seçili (N) Ücretlendir" butonu.
+ * Bir firma = bir section. İçinde tüm txId'ler düz tabloda, başlıkta
+ * yalnız bu firmanın seçili kayıtlarını gönderen "Ücretlendir" butonu.
  *
- * ÖNEMLİ: Footer butonu SADECE bu section'ın txId'lerini charge eder.
+ * ÖNEMLİ: Bu buton SADECE bu section'ın txId'lerini charge eder.
  * Cross-firm bulaşma riski YOK — UI hiçbir zaman birden fazla firmayı
  * tek tıklamayla POST'lamaz (eski global ActionBar kaldırıldı).
  */
@@ -1237,10 +1140,15 @@ function FirmSectionView({
   chargeDisabled,
   sending,
   showMsgContent,
+  searching,
+  findKeyword,
   onToggle,
   onToggleSectionAll,
   onCharge,
-  onSetTxFirm,
+  onPickFirm,
+  onCodec,
+  proxyUrl,
+  memoryReadOnly,
   onCopy,
   onBulkCopy,
   onRemove,
@@ -1256,84 +1164,97 @@ function FirmSectionView({
   const someSelected =
     !allSelected && allIds.some((id) => selected.has(id));
   const isCodec = section.accountEuId === CODEC_ACCOUNT_EU_ID;
-  const txOverridesCount = section.items.filter(
-    (it) => it.source === "tx-override",
-  ).length;
+  const selectedIds = () => section.items.filter(it => selected.has(it.transactionId)).map(it => it.transactionId);
+  const { head, company } = firmParts(section.accountName);
 
   // Which row's "save as permanent rule" popover is currently open.
   // Section-local state so only one row at a time can have a popover,
   // and navigating between sections naturally closes them all.
   const [showRules, setShowRules] = useState(false);
-  const [editingTx, setEditingTx] = useState<number | null>(null);
   const [popoverTxId, setPopoverTxId] = useState<number | null>(null);
 
-  const [page, setPage] = useState(0);
-  const pageCount = Math.max(1, Math.ceil(totalIds / SECTION_PAGE_SIZE));
-  const activePage = Math.min(page, pageCount - 1);
-  const first = activePage * SECTION_PAGE_SIZE;
-  const visibleItems = section.items.slice(first, first + SECTION_PAGE_SIZE);
+  const [folded, setCollapsed] = useState(false);
+  const collapsed = folded && !searching;
+  const sectionRef = useRef<HTMLElement>(null);
+  const toggleCollapsed = () => {
+    // The header may be pinned far below the section's start. Return there first.
+    if (!collapsed && (sectionRef.current?.getBoundingClientRect().top ?? 0) < 0) sectionRef.current?.scrollIntoView();
+    setCollapsed(!collapsed);
+  };
+  const chunks = useMemo(() => Array.from({ length: Math.ceil(totalIds / CHUNK_SIZE) },
+    (_, index) => section.items.slice(index * CHUNK_SIZE, (index + 1) * CHUNK_SIZE)), [section.items, totalIds]);
 
   return (
     <section
+      ref={sectionRef}
       className={`review-firm-section ${isCodec ? "codec" : ""}`}
       data-firm-key={section.firmKey}
     >
       <div className="review-firm-section__head">
-        <span className={`pill sm ${isCodec ? "warn" : "accent"}`}>
-          {section.accountName ?? "Bilinmeyen firma"}
-        </span>
-        <span className="muted" style={{ fontSize: 10.5 }}>
-          {totalIds} tx · {section.selectedCount} seçili
-          {txOverridesCount > 0 && (
-            <>
-              {" "}
-              · <strong>{txOverridesCount}</strong> reassign
-            </>
-          )}
-        </span>
-      </div>
-
-      {!isCodec && section.accountEuId && (
-        <div>
-          <button className="ghost sm" aria-expanded={showRules} onClick={() => setShowRules(open => !open)}>Firma kuralları</button>
-          {showRules && <FirmOverrideMini accountEuId={section.accountEuId} accountName={section.accountName ?? "Bilinmeyen firma"} />}
+        <button
+          className="tx-row__check"
+          onClick={() => onToggleSectionAll(allIds)}
+          title={allSelected ? "Firmanın seçimini kaldır" : `Firmanın ${totalIds} kaydını seç`}
+          aria-label={allSelected ? "Firmanın seçimini kaldır" : "Firmanın tümünü seç"}
+        >
+          {allSelected || someSelected
+            ? <CheckSquare color="var(--accent)" style={{ opacity: allSelected ? 1 : 0.5 }} />
+            : <Square color="var(--text-2)" />}
+        </button>
+        <button className="icon" disabled={searching} aria-expanded={!collapsed} aria-label={collapsed ? "Kayıtları aç" : "Kayıtları kapat"}
+          title={collapsed ? "Kayıtları aç" : "Kayıtları kapat"} onClick={toggleCollapsed}>
+          {collapsed ? <ChevronRight size={16} /> : <ChevronDown size={16} />}
+        </button>
+        <div className="firm-name">
+          <strong>{head}</strong>
+          <span title={section.accountName ?? undefined}>{isCodec ? "Firması bulunamayan kayıtlar" : company}</span>
         </div>
-      )}
+        <span className="muted">{totalIds} kayıt</span>
+        {section.selectedCount > 0 && (
+          <div className="copy-group" role="group" aria-label="Seçili işlem numaralarını kopyala">
+            <Copy size={14} />
+            {BULK_COPY_FORMATS.map((fmt) => (
+              <button key={fmt} className="ghost sm" onClick={() => onBulkCopy(selectedIds(), fmt)}
+                title={`Örnek: ${formatTxIdsForCopy([1001, 1002], fmt)}`}>{bulkCopyLabel(fmt)}</button>
+            ))}
+          </div>
+        )}
+        {!isCodec && section.accountEuId && (
+          <button className="ghost" aria-expanded={showRules} onClick={() => setShowRules(open => !open)}><KeyRound size={14} /> Firma anahtarları</button>
+        )}
+        <button className="primary" onClick={() => onCharge(selectedIds())} disabled={chargeDisabled || section.selectedCount === 0}
+          title={section.selectedCount ? `${head} firmasına tek istekle gönder` : "Önce kayıt seç"}>
+          {sending ? <Loader2 size={14} className="spin" /> : <Zap size={14} />}
+          Ücretlendir{section.selectedCount > 0 && ` (${section.selectedCount})`}
+        </button>
+      </div>
+      {showRules && !isCodec && <FirmKeys proxyUrl={proxyUrl} accountEuId={section.accountEuId}
+        accountName={section.accountName ?? head} readOnly={memoryReadOnly} />}
 
-      <table className="review-tx-table">
+      {!collapsed && <div className="review-tx-scroll"><table className="review-tx-table">
         <thead>
           <tr>
             <th className="tx-check">
-              <button
-                className="tx-row__check ghost"
-                onClick={() => onToggleSectionAll(allIds)}
-                title={allSelected ? "Tümünü seçimi kaldır" : "Tümünü seç"}
-                aria-label="Tümünü seç"
-              >
-                {allSelected ? (
-                  <CheckSquare size={12} color="var(--accent)" />
-                ) : someSelected ? (
-                  <CheckSquare size={12} color="var(--accent)" style={{ opacity: 0.5 }} />
-                ) : (
-                  <Square size={12} color="var(--text-2)" />
-                )}
-              </button>
+              <span className="sr-only">Seçim</span>
             </th>
-            <th className="tx-id">txId</th>
-            <th className="tx-kw">keyword1</th>
-            <th className="tx-kw">keyword2</th>
-            {showMsgContent && <th className="tx-msg">msgContent</th>}
+            <th className="tx-id">İşlem no</th>
+            <th className="tx-kw">Anahtar 1</th>
+            <th className="tx-kw">Anahtar 2</th>
+            {showMsgContent && <th className="tx-msg">Mesaj</th>}
+            <th className="tx-matched">Eşleşen keyword</th>
             <th className="tx-conf">Güven</th>
             <th className="tx-firm-picker">Firma</th>
-            <th className="tx-actions">İşlem</th>
+            <th className="tx-actions"><span className="sr-only">İşlemler</span></th>
           </tr>
         </thead>
-        <tbody>
-          {visibleItems.map((item) => {
+        {chunks.map((chunk, index) => <RowChunk key={index} count={chunk.length} columns={showMsgContent ? 9 : 8}>{() =>
+          chunk.map((item) => {
             const it = itemsById.get(item.transactionId);
             const isSelected = selected.has(item.transactionId);
             const isTxOverridden = item.source === "tx-override";
-            const firmOfRow = item.effectiveFirm;
+            const guessed = isTxOverridden || item.match.suggestionSource === "model";
+            const found = it && !isCodec ? findKeyword(it, section.accountEuId, isTxOverridden ? "" : item.match.keywordGroup,
+              isTxOverridden ? "operator" : guessed ? "model" : "catalog") : null;
             return (
               <tr
                 key={item.transactionId}
@@ -1357,7 +1278,7 @@ function FirmSectionView({
                     )}
                   </button>
                 </td>
-                <td className="tx-id" title={`Phone: ${it?.phone ?? "?"}`}>
+                <td className="tx-id" title={it?.phone ? `Telefon: ${it.phone}` : undefined}>
                   #{item.transactionId}
                 </td>
                 <td className="tx-kw" title={it?.keyword1 ?? ""}>
@@ -1368,92 +1289,54 @@ function FirmSectionView({
                 </td>
                 {showMsgContent && (
                   <td className="tx-msg" title={it?.msgContent ?? ""}>
-                    {it?.msgContent?.slice(0, 80) ?? "—"}
+                    {(searching ? it?.msgContent : it?.msgContent?.slice(0, 80)) ?? "—"}
                   </td>
                 )}
+                <td className="tx-matched">
+                  <MatchedKeyword found={found} text={guessed || isCodec ? "" : item.match.keywordGroup} />
+                </td>
                 <td className="tx-conf">
-                  {item.match.suggestionSource === "model" && !isTxOverridden && (
-                    <span className="pill sm warn" title={item.match.reasoning}>Model önerisi</span>
+                  {isTxOverridden ? <span className="tx-origin">Sen seçtin</span> : (
+                    <span className={`tx-origin ${item.match.confidence}`} title={item.match.reasoning}>
+                      {CONFIDENCE_LABEL[item.match.confidence]}
+                      {item.match.suggestionSource === "model" && <small>Model önerisi</small>}
+                      {item.match.suggestionSource === "memory" && <small>Hafızadan</small>}
+                    </span>
                   )}
-                  <span className={`pill sm ${item.match.confidence}`}>
-                    {item.match.confidence}
-                  </span>
                 </td>
                 <td className="tx-firm-picker">
-                  {editingTx !== item.transactionId ? <button className="ghost sm"
-                    onClick={() => setEditingTx(item.transactionId)}>{firmOfRow.accountName ?? "Firma seç"}</button> : <select
-                    autoFocus onBlur={() => setEditingTx(null)}
-                    value={firmOfRow.accountEuId}
-                    onChange={(e) => { setEditingTx(null); void onSetTxFirm(item.transactionId, e.target.value); }}
-                    title={
-                      isTxOverridden
-                        ? "Bu txId reassign edildi (önceki AI önerisi geçersiz)"
-                        : firmOfRow.accountName ?? ""
-                    }
-                    className={isTxOverridden ? "tx-override" : ""}
-                  >
-                    <option value={CODEC_ACCOUNT_EU_ID}>Codec (fallback)</option>
-                    {customers.map((c) => (
-                      <option key={c.acntEuId} value={c.acntEuId}>
-                        {c.name}
-                      </option>
-                    ))}
-                  </select>}
+                  <button className="ghost sm" onClick={() => onPickFirm(item.transactionId)}>Değiştir</button>
+                  {!isCodec && <button className="ghost sm" title="Codec'e ata, ücretlendirme yapılmaz"
+                    aria-label="Codec'e ata" onClick={() => onCodec(item.transactionId)}>Codec</button>}
                 </td>
                 <td className="tx-actions" style={{ position: "relative" }}>
                   <button
-                    className="ghost sm"
+                    className="icon"
                     onClick={() => onCopy(item.transactionId)}
-                    title="txId'i kopyala"
+                    title="İşlem numarasını kopyala"
+                    aria-label="İşlem numarasını kopyala"
                   >
-                    <Copy size={10} />
+                    <Copy size={14} />
                   </button>
                   <button
-                    className="ghost sm"
+                    className="icon"
+                    onClick={() => setPopoverTxId(popoverTxId === item.transactionId ? null : item.transactionId)}
+                    title="Bu kelimeyi içeren bütün mesajlar için kural ekle"
+                    aria-label="Kelime kuralı ekle"
+                  >
+                    <BookPlus size={14} />
+                  </button>
+                  <button
+                    className="icon"
                     onClick={() => onRemove(item.transactionId)}
-                    title="Bu txId'yi tablodan kaldır (charge etmez)"
-                    aria-label="Kaldır"
+                    title="Listeden kaldır, ücretlendirme yapılmaz"
+                    aria-label="Listeden kaldır"
                   >
-                    <X size={10} />
-                  </button>
-                  <button
-                    className="ghost sm"
-                    onClick={() =>
-                      setPopoverTxId(
-                        popoverTxId === item.transactionId
-                          ? null
-                          : item.transactionId,
-                      )
-                    }
-                    title={
-                      item.match.confidence === "low"
-                        ? "Sabit kural yap — bu keyword için kalıcı yönlendirme kuralı oluştur"
-                        : "Bu tx için kalıcı keyword→firma kuralı oluştur"
-                    }
-                    aria-label="Kural ekle"
-                    style={
-                      item.match.confidence === "low"
-                        ? { color: "var(--accent)" }
-                        : undefined
-                    }
-                  >
-                    <BookPlus size={10} />
-                    {item.match.confidence === "low" && (
-                      <span
-                        style={{
-                          marginLeft: 4,
-                          fontSize: 10,
-                          fontWeight: 500,
-                        }}
-                      >
-                        Sabit kural yap
-                      </span>
-                    )}
+                    <X size={14} />
                   </button>
                   {popoverTxId === item.transactionId && (
                     <AddRuleInlinePopover
                       transactionId={item.transactionId}
-                      matchedField={item.match.matchedField}
                       matchedValue={item.match.matchedValue}
                       suggestedAccountName={item.match.suggestedAccountName}
                       suggestedAccountEuId={item.match.suggestedAccountEuId}
@@ -1470,78 +1353,18 @@ function FirmSectionView({
                 </td>
               </tr>
             );
-          })}
-        </tbody>
-      </table>
+          })}</RowChunk>)}
+      </table></div>}
 
-      {pageCount > 1 && (
-        <div className="footer-actions">
-          <button className="ghost sm" disabled={activePage === 0} onClick={() => setPage(activePage - 1)}>Önceki</button>
-          <span className="muted">{activePage + 1} / {pageCount}</span>
-          <button className="ghost sm" disabled={activePage + 1 === pageCount} onClick={() => setPage(activePage + 1)}>Sonraki</button>
-        </div>
-      )}
-
-      <div className="review-firm-section__footer">
-        <span className="muted" style={{ fontSize: 11 }}>
-          {section.selectedCount > 0
-            ? `${section.selectedCount} txId seçili`
-            : "Seçim yok — tek tek checkbox'lardan işaretleyebilirsin"}
-        </span>
-        <div className="footer-actions">
-          <div
-            className="footer-actions__copy"
-            role="group"
-            aria-label="Toplu kopyala"
-          >
-            <span
-              className="footer-actions__label muted"
-              title="Seçili txId'leri farklı formatlarda panoya kopyala"
-            >
-              <Copy size={10} /> Kopyala:
-            </span>
-            {BULK_COPY_FORMATS.map((fmt) => {
-              const sample = formatTxIdsForCopy([1001, 1002], fmt);
-              return (
-                <button
-                  key={fmt}
-                  className="ghost sm"
-                  disabled={section.selectedCount === 0}
-                  onClick={() => {
-                    const ids = section.items
-                      .filter((it) => selected.has(it.transactionId))
-                      .map((it) => it.transactionId);
-                    onBulkCopy(ids, fmt);
-                  }}
-                  title={`Seçili txId'leri ${bulkCopyLabel(fmt)} formatında kopyala — örn. ${sample}`}
-                >
-                  {bulkCopyLabel(fmt)}
-                </button>
-              );
-            })}
-          </div>
-          <button
-            className="primary sm"
-            onClick={() => {
-              const ids = section.items
-                .filter((it) => selected.has(it.transactionId))
-                .map((it) => it.transactionId);
-              onCharge(ids);
-            }}
-            disabled={chargeDisabled || section.selectedCount === 0}
-            title={`${section.accountName ?? "?"} firmasına tek istekle gönder`}
-          >
-            {sending ? (
-              <Loader2 size={11} className="spin" />
-            ) : (
-              <Zap size={11} />
-            )}
-            Seçili ({section.selectedCount}) Ücretlendir
-          </button>
-        </div>
-      </div>
     </section>
   );
+}
+
+/** The keyword, plus the text as it was typed when the spelling differs. */
+function MatchedKeyword({ found, text }: { found: FoundKeyword | null; text: string }) {
+  if (found) return <><strong>{found.keyword}</strong>{found.typed && <small>yazılan: {found.typed}</small>}</>;
+  return text ? <span>{text.toLocaleUpperCase("tr-TR")}</span>
+    : <span className="muted" title="Metinde bu firmanın bir keyword'ü açıkça geçmiyor">Net keyword yok</span>;
 }
 
 /**

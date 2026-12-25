@@ -24,7 +24,12 @@ const OVERRIDES_KEY_V2 = "overrides.v2";
 
 export async function loadSettings(): Promise<Settings> {
   const raw = await chrome.storage.local.get(SETTINGS_KEY);
-  return { ...DEFAULT_SETTINGS, ...(raw[SETTINGS_KEY] ?? {}) };
+  const stored = raw[SETTINGS_KEY] as Partial<Settings> | undefined;
+  if (!stored || (stored.settingsVersion ?? 1) >= 2) return { ...DEFAULT_SETTINGS, ...stored };
+  // Version 2 moved the default from an API key to the Claude subscription.
+  // Applied once: a model picked afterwards is stored with the new version.
+  const { model, modelReasoningEffort, clusteringEnabled, settingsVersion } = DEFAULT_SETTINGS;
+  return { ...DEFAULT_SETTINGS, ...stored, model, modelReasoningEffort, clusteringEnabled, settingsVersion };
 }
 
 export async function saveSettings(settings: Settings): Promise<void> {
@@ -138,7 +143,7 @@ export async function loadSession(): Promise<SessionState> {
     // Technical failures, conflicts and unknown/retired account IDs stay out.
     const oldModelProposal = match.reviewStatus === "incomplete" &&
       match.reasoning === "Model firma önerdi ancak katalog kanıtı yetersiz. Öneriyi inceleyin.";
-    if (!accountId && match.reviewStatus === "unmatched" && match.suggestionSource !== "model" && meaningfulItems.has(match.transactionId) &&
+    if (!accountId && match.reviewStatus === "unmatched" && !match.suggestionSource && meaningfulItems.has(match.transactionId) &&
         !session.txFirmOverrides[match.transactionId]) {
       return { ...match, reviewStatus: "incomplete" as const,
         reasoning: "Firma belirlenemedi. Codec için açık firma seçimi gerekiyor." };
@@ -150,7 +155,7 @@ export async function loadSession(): Promise<SessionState> {
         suggestedAccountName: name, confidence: "low" as const,
         reasoning: "Firma model tarafından önerildi. Yerel katalog kanıtı yetersiz." };
     }
-    if (match.suggestionSource === "model" && name === undefined) {
+    if (match.suggestionSource && name === undefined) {
       return { ...match, reviewStatus: "incomplete" as const, suggestionSource: undefined,
         suggestedAccountEuId: null, suggestedAccountName: null, reasoning: "Önerilen firma güncel katalogda bulunamadı." };
     }

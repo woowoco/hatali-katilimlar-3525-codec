@@ -23,7 +23,7 @@ export type MatchField = "keyword1" | "keyword2" | "msgContent";
 
 /** One per transactionId — produced by the AI for every input item. */
 export interface ItemMatch {
-  suggestionSource?: "model";
+  suggestionSource?: "model" | "memory";
   candidateAccountIds?: string[];
   reviewStatus?: "suggested" | "unmatched" | "conflict" | "incomplete";
   transactionId: number;
@@ -69,7 +69,15 @@ export interface KeywordOverride {
   matchMode?: OverrideMatchMode;
 }
 
+/** A text whose firm the operator has confirmed before. */
+export interface ConfirmedText {
+  text: string;
+  accountEuId: string;
+}
+
 export interface CategorizeRequest {
+  /** Filled in by the proxy from the firm memory, never by the client. */
+  confirmed?: ConfirmedText[];
   detailedReview?: boolean;
   protocolVersion?: number;
   items: UnmatchedItem[];

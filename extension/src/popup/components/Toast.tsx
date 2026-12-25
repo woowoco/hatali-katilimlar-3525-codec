@@ -11,19 +11,27 @@ import { AlertTriangle, CheckCircle2, Info, X } from "lucide-react";
 
 type ToastKind = "success" | "error" | "info";
 
+interface ToastAction {
+  label: string;
+  run: () => unknown;
+}
+
 interface Toast {
   id: number;
+  action?: ToastAction;
   message: string;
   kind: ToastKind;
 }
 
 interface ToastApi {
-  push: (msg: string, kind?: ToastKind) => void;
+  push: (msg: string, kind?: ToastKind, action?: ToastAction) => void;
 }
 
 const ToastCtx = createContext<ToastApi | null>(null);
 
 const DEFAULT_TTL_MS = 4500;
+/** Leaves time to read and press the button, such as "Geri al". */
+const ACTION_TTL_MS = 12_000;
 
 /**
  * Minimal toast system. Mount once at the app root (App.tsx) and call
@@ -35,12 +43,12 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<Toast[]>([]);
   const nextId = useRef(1);
 
-  const push = useCallback((message: string, kind: ToastKind = "info") => {
+  const push = useCallback((message: string, kind: ToastKind = "info", action?: ToastAction) => {
     const id = nextId.current++;
-    setToasts((cur) => [...cur, { id, message, kind }]);
+    setToasts((cur) => [...cur, { id, message, kind, action }]);
     setTimeout(() => {
       setToasts((cur) => cur.filter((t) => t.id !== id));
-    }, DEFAULT_TTL_MS);
+    }, action ? ACTION_TTL_MS : DEFAULT_TTL_MS);
   }, []);
 
   const dismiss = useCallback((id: number) => {
@@ -89,6 +97,13 @@ function ToastView({ toast, onDismiss }: { toast: Toast; onDismiss: () => void }
     >
       <Icon size={14} />
       <span className="toast__msg">{toast.message}</span>
+      {toast.action && (
+        <button className="toast__action" onKeyDown={(e) => e.stopPropagation()} onClick={(e) => {
+          e.stopPropagation();
+          onDismiss();
+          void toast.action?.run();
+        }}>{toast.action.label}</button>
+      )}
       <X size={11} className="toast__close" />
     </div>
   );

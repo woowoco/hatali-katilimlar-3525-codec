@@ -194,7 +194,8 @@ export async function categorizeWithCodex(
           const annotated = raw.map(value => {
             const match = value as { matchedValue?: unknown; suggestedAccountEuId?: unknown; reasoning?: unknown };
             return { ...match, keywordGroup: typeof match?.matchedValue === "string" ? match.matchedValue : "",
-              confidence: match?.suggestedAccountEuId == null ? "low" : "medium",
+              // This path does not ask Codex how sure it is.
+              confidence: req.detailedReview || match?.suggestedAccountEuId == null ? "low" : "medium",
               reasoning: typeof match?.reasoning === "string" ? match.reasoning :
                 req.detailedReview ? "" : "Firma önerisi, işlem alanı ve katalogla karşılaştırıldı." };
           });

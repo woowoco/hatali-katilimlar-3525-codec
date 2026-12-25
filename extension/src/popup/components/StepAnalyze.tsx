@@ -1,16 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useNavigate, useOutletContext } from "react-router-dom";
+import { Link, useNavigate, useOutletContext } from "react-router-dom";
 import {
   Sparkles,
-  AlertTriangle,
-  Cpu,
-  ListChecks,
   Loader2,
   X,
   Wifi,
-  Filter,
-  Layers,
 } from "lucide-react";
+import { listMemory } from "../../lib/memory.js";
 import { coverAnalysis, planHybrid, categorize, type CategorizeProgressInfo, applySubset, selectNewBatchMatches } from "../../lib/ai.js";
 import {
   clusterByFingerprint,
@@ -93,6 +89,7 @@ export function StepAnalyze() {
     subset.mode === "range" ? String(subset.end) : "600",
   );
 
+  const [showPreview, setShowPreview] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
 
   const mounted = useRef(true);
@@ -154,8 +151,16 @@ export function StepAnalyze() {
     [overrides],
   );
 
+  // How much the operator has already taught, shown next to the run button.
+  const [memoryCount, setMemoryCount] = useState<number | null>(null);
+  useEffect(() => {
+    let live = true;
+    if (!settings.demoMode) listMemory(settings.proxyUrl).then(list => { if (live) setMemoryCount(list.length); }, () => undefined);
+    return () => { live = false; };
+  }, [settings.proxyUrl, settings.demoMode]);
+
   const [modelBudget, setModelBudget] = useState(0);
-  const run = async (mode: "model" | "local" | "hybrid" | "retry" = "model") => {
+  const run = async (mode: "model" | "local" | "hybrid" | "retry") => {
     if (abortRef.current) return;
     const localFirst = mode === "hybrid" || mode === "retry";
     setError(null);
@@ -224,7 +229,7 @@ export function StepAnalyze() {
         retained = (session.matches ?? []).filter(m => m && !selectedIds.has(m.transactionId));
       }
       if (itemsToSend.length === 0) {
-        throw new Error("Subset boş — aralığı kontrol et (örn. 'İlk 600')");
+        throw new Error("Seçilen aralıkta analiz edilecek kayıt yok.");
       }
 
       const pinned = { ...session.txFirmOverrides };
@@ -239,20 +244,17 @@ export function StepAnalyze() {
         matches: complete([]), lastBatches: [], lastItemsCount: itemsToSend.length + retained.length,
       });
       setSession(runSession);
-      // Only the deterministic local pass may share exact duplicates.
-      const clusteringOn = mode === "local" || localFirst;
-      let llmItems: UnmatchedItem[];
-      let expand: (matches: ItemMatch[]) => ItemMatch[];
-
-      if (clusteringOn) {
-        const { representatives, clusterMap } = clusterByFingerprint(itemsToSend);
-        llmItems = representatives;
-
-        expand = (matches) => expandClusterMatches(matches, clusterMap);
-      } else {
-        llmItems = itemsToSend;
-        expand = (matches) => matches;
-      }
+      // Records with exactly the same three fields share one decision. The
+      // local pass is deterministic, so it always may. See Settings for the model.
+      let llmItems: UnmatchedItem[] = itemsToSend;
+      let expand = (matches: ItemMatch[]) => matches;
+      const shareDuplicates = (items: UnmatchedItem[], share: boolean) => {
+        const { representatives, clusterMap } = clusterByFingerprint(items);
+        llmItems = share ? representatives : items;
+        expand = share ? (matches) => expandClusterMatches(matches, clusterMap) : (matches) => matches;
+      };
+      const shareForModel = settings.clusteringEnabled !== false;
+      shareDuplicates(itemsToSend, mode === "local" || localFirst || shareForModel);
 
       // Incremental persistence: every batch-done appends its expanded
       // matches to `runningMatchesRef` and triggers a debounced
@@ -303,15 +305,14 @@ export function StepAnalyze() {
         const queuedIds = new Set(itemsToSend.map(item => item.transactionId));
         localFallback = new Map(plan.initial.filter(match => match.reviewStatus === "conflict" && queuedIds.has(match.transactionId))
           .map(match => [match.transactionId, match]));
-        llmItems = itemsToSend;
-        expand = matches => matches;
+        shareDuplicates(itemsToSend, shareForModel);
         if (!llmItems.length) {
           setSession(await updateSession(runSession, { matches: localCheckpoint, model: mode === "retry" ? session.model : "yerel", lastBatches: [], lastItemsCount: localCheckpoint.length }));
           toast.push(plan.initial.length + " kayıt yerelde işlendi.", "success");
           if (mounted.current) navigate("/review");
           return;
         }
-        toast.push(plan.retained.length + " kayıt yerelde ayrıldı. Modele " + llmItems.length + " ayrı kayıt gönderiliyor.", "info");
+        toast.push(plan.retained.length + " kayıt yerelde çözüldü. Kalan " + itemsToSend.length + " kayıt için modele " + llmItems.length + " farklı metin gönderiliyor.", "info");
       }
 
       const result = await categorize(
@@ -391,15 +392,13 @@ export function StepAnalyze() {
         const failed = result.failedBatches?.length ?? 0;
         toast.push(
           `Kısmi sonuç: ${finalMatches.length} eşleşme alındı${
-            failed > 0 ? `, ${failed} batch başarısız oldu` : ""
+            failed > 0 ? `, ${failed} parça başarısız oldu` : ""
           }. Devam edebilirsin.`,
           "info",
         );
       } else {
         toast.push(
-          `${finalMatches.length} işlem incelendi (${result.batches} batch${
-            mode === "local" ? " · yerel inceleme" : " · ayrıntılı model incelemesi"
-          })`,
+          `${finalMatches.length} kayıt incelendi.`,
           "success",
         );
       }
@@ -465,11 +464,11 @@ export function StepAnalyze() {
       // (network refused, no batches even started, etc.). Stay on the
       // analyze screen and surface the error normally.
       if (aborted) {
-        toast.push("AI çalıştırma iptal edildi", "info");
+        toast.push("Analiz iptal edildi", "info");
         setError(null);
       } else {
         setError(msg);
-        toast.push(`AI çalıştırma başarısız: ${msg}`, "error");
+        toast.push(`Analiz başarısız: ${msg}`, "error");
       }
     } finally {
       window.clearTimeout(deadline);
@@ -513,8 +512,8 @@ export function StepAnalyze() {
 
   const progressLabel = progress
     ? progress.batchesTotal
-      ? `Batch ${(progress.batchIndex ?? 0) + 1}/${progress.batchesTotal}`
-      : "AI proxy'ye bağlanılıyor…"
+      ? `Parça ${(progress.batchIndex ?? 0) + 1}/${progress.batchesTotal}`
+      : "Yerel eşleştirme sürüyor"
     : "";
 
   const elapsedSec = startedAt
@@ -545,34 +544,29 @@ export function StepAnalyze() {
       ? session.lastBatches.length
       : null);
   const runningBatch = progress?.batchIndex;
+  const missing = session.matches?.filter(m => m?.reviewStatus === "incomplete" || m?.reviewStatus === "conflict").length ?? 0;
 
   return (
     <div className="section">
-      <h2>AI ile Eşleştir</h2>
+      <h2>Analiz Et</h2>
+      <p className="page-intro">Kayıtlara firma önerir. Hiçbir kayıt ücretlendirilmez, son kararı İnceleme ekranında sen verirsin.</p>
 
-      <div className="summary">
-        <div style={{ display: "flex", justifyContent: "space-between", gap: 12 }}>
-          <div>
-            <div className="num">{session.items.length.toLocaleString("tr-TR")}</div>
-            <div className="lbl">kayıt</div>
-          </div>
-          <div>
-            <div className="num">{session.customers.length.toLocaleString("tr-TR")}</div>
-            <div className="lbl">firma</div>
-          </div>
-          <div>
-            <div className="num" style={{ display: "flex", alignItems: "center", gap: 4 }}>
-              <Cpu size={14} />
-            </div>
-            <div className="lbl">{settings.model}</div>
-          </div>
-        </div>
-      </div>
+      {error && <div className="notice notice--danger" role="alert">{error}</div>}
 
-      {error && (
-        <div className="errors" style={{ marginTop: 0, marginBottom: 10 }}>
-          <div className="err">
-            <AlertTriangle size={11} style={{ verticalAlign: "middle" }} /> {error}
+      {!busy && (
+        <div className="card">
+          <dl className="stats">
+            <div><dt>Analiz edilecek kayıt</dt><dd>{previewCount.toLocaleString("tr-TR")}</dd></div>
+            <div><dt>Hafızadaki anahtar</dt><dd><Link to="/memory">{memoryCount?.toLocaleString("tr-TR") ?? "–"}</Link></dd></div>
+            <div><dt>Kelime kuralı</dt><dd><Link to="/memory">{activeOverrides.length.toLocaleString("tr-TR")}</Link></dd></div>
+          </dl>
+          <p className="card__text">Önce firma hafızası ve yazım hatalarını tanıyan yerel motor çalışır. Çözülemeyen metinleri {settings.model} okur.</p>
+          <div className="actions">
+            <button className="primary" onClick={() => void run("hybrid")} disabled={!previewCount}>
+              <Sparkles size={14} /> {session.matches ? "Yeniden analiz et" : "Analiz et"}
+            </button>
+            {missing > 0 && <button onClick={() => void run("retry")}>Kalan {missing.toLocaleString("tr-TR")} kaydı tamamla</button>}
+            {session.matches && <Link className="button" to="/review">Sonuçları incele</Link>}
           </div>
         </div>
       )}
@@ -605,8 +599,8 @@ export function StepAnalyze() {
             <Loader2 size={14} className="spin" />
             <span>
               {progress?.batchesTotal
-                ? `Batch ${(progress.batchIndex ?? -1) + 2}/${progress.batchesTotal}`
-                : "AI proxy'ye bağlanılıyor…"}
+                ? "Model yanıtı bekleniyor"
+                : "Hafıza ve yerel motor kayıtları eşleştiriyor"}
               {progress?.currentBatchSize
                 ? ` · ${progress.currentBatchSize} kayıt işleniyor`
                 : ""}
@@ -617,33 +611,25 @@ export function StepAnalyze() {
             <div className="batch-running__warn">
               <Wifi size={12} />
               <span>
-                60 saniyedir proxy'den veri gelmiyor. MiniMax API yavaş veya
-                takılı olabilir; istersen iptal edebilirsin.
+                2 dakikadır yeni sonuç gelmedi. Model yavaş yanıt veriyor
+                olabilir; istersen iptal edebilirsin.
               </span>
             </div>
           )}
           <button
             className="batch-running__cancel"
             onClick={cancel}
-            title="Kategorizasyonu iptal et (henüz gönderilmemiş batch'ler atlanır)"
+            title="Durdur. Tamamlanan sonuçlar korunur."
           >
             <X size={11} /> İptal
           </button>
         </div>
       )}
 
-      <div className="muted" style={{ marginTop: 10, fontSize: 11, marginBottom: 8 }}>
-        <Sparkles size={11} style={{ verticalAlign: "middle" }} /> AI her kayıt için{" "}
-        <em>okumayacağı</em> sadece <strong>öneri</strong> üretir. Hiçbir otomatik
-        ücretlendirme yapmaz — sonraki adımda sen her satırı kendin tetiklersin.
-      </div>
-
       {!busy && session.items.length > 0 && (
-        <div className="subset-picker">
-          <div className="subset-picker__head">
-            <Filter size={11} style={{ verticalAlign: "middle" }} />
-            <span>Hangi kayıtlar işlensin?</span>
-          </div>
+        <details className="card options">
+          <summary>Seçenekler</summary>
+          <h3>Hangi kayıtlar</h3>
           <div className="subset-picker__radios">
             <label>
               <input
@@ -699,7 +685,7 @@ export function StepAnalyze() {
                 checked={draftMode === "range"}
                 onChange={() => setDraftMode("range")}
               />
-              <span>Aralık [</span>
+              <span>Aralık</span>
               <input
                 type="number"
                 min={0}
@@ -709,7 +695,7 @@ export function StepAnalyze() {
                 disabled={draftMode !== "range"}
                 style={{ width: 70 }}
               />
-              <span>,</span>
+              <span>ile</span>
               <input
                 type="number"
                 min={0}
@@ -719,87 +705,31 @@ export function StepAnalyze() {
                 disabled={draftMode !== "range"}
                 style={{ width: 70 }}
               />
-              <span>)</span>
+              <span>arası</span>
             </label>
           </div>
-          <div className="subset-picker__preview">
-            <div>
-              <strong>Seçili:</strong>{" "}
-              <strong>{previewCount.toLocaleString("tr-TR")}</strong> kayıt
-            </div>
-            <p className="muted">Model her kaydın iki anahtar kelimesini ve mesajını ayrı ayrı inceler.</p>
+          <h3>Başka çalıştırma yolları</h3>
+          <div className="actions">
+            <button disabled={!previewCount} onClick={() => void run("local")}>Yalnız yerel motor</button>
+            <button disabled={!previewCount} onClick={() => void run("model")}>Hepsini modele sor</button>
           </div>
-        </div>
+          <label htmlFor="model-budget">Model için süre sınırı</label>
+          <select id="model-budget" className="narrow" value={modelBudget} onChange={event => setModelBudget(Number(event.target.value))}>
+            <option value={0}>Sınır yok</option><option value={180}>3 dakika</option><option value={600}>10 dakika</option>
+          </select>
+        </details>
       )}
 
       {!busy && previewCount > 0 && (
-        <PreviewTable title="Seçili kayıtlar" items={subsetItems} />
+        <details className="card options" onToggle={event => setShowPreview(event.currentTarget.open)}>
+          <summary>Seçili kayıtları gör</summary>
+          {showPreview && <PreviewTable items={subsetItems} />}
+        </details>
       )}
 
-      {!busy && activeOverrides.length > 0 && (
-        <div className="override-summary">
-          <strong>{activeOverrides.length}</strong> override kuralı
-          yüklü. Çakışmalar manuel incelemeye ayrılır.
-          <ul>
-            {activeOverrides.slice(0, 5).map((o) => (
-              <li key={o.id}>
-                <code>{o.accountName}</code> ←{" "}
-                <span className="override-summary__kw">
-                  {o.keywords.slice(0, 4).join(", ")}
-                  {o.keywords.length > 4 ? ` …+${o.keywords.length - 4}` : ""}
-                </span>
-                {!o.acntEuId && (
-                  <span className="override-summary__warn">
-                    (firm listede yok)
-                  </span>
-                )}
-              </li>
-            ))}
-            {activeOverrides.length > 5 && (
-              <li className="override-summary__more">
-                …ve {activeOverrides.length - 5} kural daha
-              </li>
-            )}
-          </ul>
-        </div>
-      )}
-
-      <div className="row">
-        <button
-          className="primary"
-          onClick={() => void run()}
-          disabled={busy || session.items.length === 0}
-        >
-          <Sparkles size={12} />
-          {session.matches ? "Modelle yeniden incele" : "Modelle incele"}
-        </button>
-      </div>
-
-      <div className="row">
-        <button disabled={busy || !session.items.length} onClick={() => void run("local")}>Hızlı yerel inceleme</button>
-        <button disabled={busy || !session.items.length} onClick={() => void run("hybrid")}>Yerel + yapay zekâ</button>
-        <label>Ekranda bekleme sınırı <select value={modelBudget} disabled={busy} onChange={event => setModelBudget(Number(event.target.value))}>
-          <option value={0}>Otomatik durdurma yok</option><option value={180}>3 dakika</option><option value={600}>10 dakika</option>
-        </select></label>
-        {session.matches?.some(m => m?.reviewStatus === "incomplete" || m?.reviewStatus === "conflict") &&
-          <button disabled={busy} onClick={() => void run("retry")}>Eksikleri tamamla</button>}
-      </div>
       {liveRows.length > 0 && (
-        <div className="batch-list">
-          <div className="batch-list__head">
-            <span>
-              <ListChecks size={11} style={{ verticalAlign: "middle" }} />{" "}
-              Batch breakdown
-            </span>
-            <span>
-              {liveRows.length}
-              {totalBatches ? `/${totalBatches}` : ""} batch ·{" "}
-              {liveRows.reduce((s, b) => s + b.matches, 0)} eşleşme
-              {session.lastItemsCount
-                ? ` · ${session.lastItemsCount} kayıt`
-                : ""}
-            </span>
-          </div>
+        <details className="card options">
+          <summary>{busy ? "Ayrıntılı ilerleme" : "Son çalışmanın ayrıntıları"} ({liveRows.length}{totalBatches ? `/${totalBatches}` : ""} parça)</summary>
           <div className="batch-list__rows">
             {liveRows.map((b) => {
               const pct =
@@ -828,76 +758,25 @@ export function StepAnalyze() {
                   <span className="batch-list__matches">
                     {b.matches}/{b.size}
                   </span>
-                  <span className="batch-list__pct">
-                    {b.accumulated.toLocaleString("tr-TR")}↗
-                  </span>
                 </div>
               );
             })}
           </div>
-        </div>
-      )}
-
-      {session.matches && !busy && (
-        <div className="muted" style={{ marginTop: 10, fontSize: 11 }}>
-          {session.matches.length} kayıt eşleştirildi. <strong>İncele</strong>{" "}
-          sekmesinden tabloya bakabilirsin.
-        </div>
+        </details>
       )}
     </div>
   );
 }
 
-/**
- * Read-only preview of items. Renders ALL rows (no truncation) — the
- * operator asked to see the complete payload before clicking "AI'ı
- * çalıştır", especially in clustering mode where the LLM-side
- * representatives differ from the original subset. The scroll container
- * is `max-height: 220px` in CSS so the table doesn't push other UI
- * off-screen on a 2700-item HAR.
- *
- * `title`  — header label. Pass a different label per table when two
- *             are shown (subset vs. representatives).
- * `accent` — when "clustering", the header gets an accent tint so the
- *             operator can visually tell "this is the LLM-side list".
- */
-function PreviewTable({
-  items,
-  title = "AI'ya gönderilecek kayıtlar (önizleme)",
-  accent,
-}: {
-  items: import("../../types.js").UnmatchedItem[];
-  title?: string;
-  accent?: "clustering";
-}) {
+/** Read-only list of the records the current options select. Mounted on demand, it can hold thousands of rows. */
+function PreviewTable({ items }: { items: UnmatchedItem[] }) {
   return (
-    <div
-      className="preview-table"
-      style={
-        accent === "clustering"
-          ? { borderColor: "var(--accent)" }
-          : undefined
-      }
-    >
-      <div className="preview-table__head">
-        <span>
-          {accent === "clustering" ? (
-            <Layers size={10} style={{ verticalAlign: "middle", marginRight: 3 }} />
-          ) : (
-            <ListChecks size={10} style={{ verticalAlign: "middle" }} />
-          )}{" "}
-          {title}
-        </span>
-        <span>{items.length.toLocaleString("tr-TR")} satır</span>
-      </div>
+    <div className="preview-table">
       <div className="preview-table__scroll">
         {items.map((it) => (
           <div key={it.transactionId} className="preview-table__row">
             <span className="preview-table__cell preview-table__cell--meta">
               #{it.transactionId}
-            </span>
-            <span className="preview-table__cell preview-table__cell--meta">
-              {it.phone}
             </span>
             <span className="preview-table__cell preview-table__cell--kw">
               {it.keyword1 || "·"}

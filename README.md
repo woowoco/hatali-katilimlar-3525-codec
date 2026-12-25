@@ -14,18 +14,24 @@ operator a keyword-grouped table. Every charge is triggered manually.
 1. **Fetch** the customer list (`GetCustomersToBeCharged`) and the
    unmatched transactions (`GetUnMatchedList`) from the operator's
    session at `admin-panel-api.codec.com.tr`.
-2. **Analyze** the unmatched batch against the customer list using an AI
-   model on MiniMax (default `MiniMax-M3`; switchable to M-series). The
+2. **Analyze** the unmatched batch against the customer list. A local,
+   typo-tolerant matcher settles the clear cases ("ycizo" → IYZICO). The
+   rest goes to an AI model, by default Claude through the operator's own
+   Claude subscription (local Claude Code CLI, no API key). MiniMax and
+   Codex models stay selectable. The
    AI returns one structured annotation per transaction: which field
    matched, the value, the keyword group, the suggested firm, confidence
    and reasoning. **It does not charge.**
-3. **Review** in a keyword-grouped table — one row per `keywordGroup`,
-   with a synthetic `__codec_fallback__` row at the bottom for items the
-   AI couldn't match. The operator can:
-   - change the suggested firm per row (firm override)
-   - select a subset of items within a row
-   - click **Tümünü ücretlendir** (charge everything in the row) or
-     **Seçili** (charge only the selected subset)
+3. **Review** firm by firm. Records without a firm are in the Codec section.
+   The operator selects records, moves them to another firm if needed, and
+   clicks **Ücretlendir (N)** to charge the selected ones. All firms are in one
+   continuous list. "Eşleşen keyword" names the catalog keyword behind each
+   assignment, because one account collects several (FLO, INS, INSTREET). The header of the firm being read stays on screen.
+   **Codec** on a row, or **Codec'e ata** for a selection, moves records to Codec
+   in one click. It charges nothing and is not remembered.
+   Every correction and every successful charge is remembered in the **firm
+   memory**, a local SQLite file. The same text gets that firm next time. The
+   Firma Hafızası page lists all keys by firm to add, rename, move or delete.
 4. **Charge** by sending one POST to `/api/Menu3525/Charged` per click.
    The request carries the array of `transactionIdsWithSubscriptionDate`.
    The HAR-confirmed endpoint accepts bulk (call #5 had 26 IDs, call #7
@@ -43,14 +49,13 @@ operator a keyword-grouped table. Every charge is triggered manually.
 │ codec.com.tr     │ appid+  │ (chrome extension)  │◄────────►│ :8787        │
 │ (production)     │ session │                     │ /categorize              │
 └──────────────────┘         └─────────────────────┘         └──────┬───────┘
-                                                                  │ HTTPS
-                                                                  │  ANTHROPI
-                                                                  │  C_API_KEY
+                                                                  │ local process
                                                                   ▼
                                                           ┌────────────────┐
-                                                          │ api.minimax.io │
-                                                          │ /anthropic     │
+                                                          │ claude CLI     │
+                                                          │ (subscription) │
                                                           └────────────────┘
+                                                  optional: MiniMax API, Codex CLI
 ```
 
 - `extension/` — React + TypeScript + Vite + crxjs. Builds to `dist/`

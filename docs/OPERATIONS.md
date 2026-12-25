@@ -15,13 +15,42 @@ The `.env.example` ships with these keys:
 
 | Variable                    | Purpose                                              |
 | --------------------------- | ---------------------------------------------------- |
-| `ANTHROPIC_API_KEY`         | MiniMax Anthropic API key                            |
+| `AI_PROVIDER`               | `claude` (default), `minimax` or `codex`; chooses the initial model picker default |
+| `CLAUDE_MODEL`              | `sonnet` (default), `opus` or `haiku`                |
+| `CLAUDE_CLI_PATH`           | Only if the proxy cannot find the Claude Code CLI    |
+| `ANTHROPIC_API_KEY`         | MiniMax API key; only for MiniMax models             |
 | `ANTHROPIC_BASE_URL`        | Defaults to `https://api.minimax.io/anthropic`       |
-| `PROXY_DEFAULT_MODEL`       | Defaults to `MiniMax-M3`                             |
-| `AI_PROVIDER`               | `minimax` (default) or `codex`; chooses the initial model picker default |
+| `PROXY_DEFAULT_MODEL`       | Default when `AI_PROVIDER=minimax`                   |
 | `CODEX_MODEL`               | Optional Codex model slug for the initial default selection |
 | `PROXY_ALLOWED_ORIGINS`     | CORS origin allowlist (e.g. `chrome-extension://*`)  |
 | `PORT`                      | Proxy port, defaults to `8787`                       |
+
+### Use the Claude subscription (default)
+
+1. Install Claude Code and sign in once with `claude auth login`. Check with
+   `claude auth status`.
+2. Start the proxy. No API key is needed.
+3. In the extension open **Ayarlar → Modelleri çek**. Claude Sonnet is
+   preselected. Opus is slower and more careful, Haiku is the fastest.
+
+The proxy starts `claude -p` for each batch without tools, MCP servers or
+project settings, in an empty temporary folder. It never passes
+`ANTHROPIC_API_KEY` or `ANTHROPIC_BASE_URL` to the CLI, so a MiniMax key in
+`.env` cannot replace the subscription. Runs count against the plan's usage
+limit. When the limit is reached or the login expires, the run stops, keeps
+the finished batches and shows the reason. Number sequences of seven or more
+digits (ID, phone, card) are masked before any provider sees them.
+
+**Analiz et** runs the local matcher first and sends only unresolved texts to
+the model, each distinct text once. Turn off **Aynı metinleri birleştir** in
+the settings to send every record separately.
+
+Measure the local matcher with a HAR capture. Both scripts are offline:
+
+```bash
+node --import tsx tests/measure-motor.ts <capture.har>
+node --import tsx tests/measure-typos.ts <capture.har>
+```
 
 ### Use the ChatGPT plan through Codex CLI
 
@@ -113,19 +142,31 @@ non-localhost URL throws immediately.
 
 | Symptom                                  | Likely cause                              | Fix                                                                                 |
 | ---------------------------------------- | ----------------------------------------- | ----------------------------------------------------------------------------------- |
-| `/categorize` returns 502                 | MiniMax rejected the request              | Read `[express] error:` and `[categorize] failed:` lines in the proxy logs          |
+| "Claude oturumu geçersiz"                 | Claude Code is signed out                 | Run `claude auth login`, then analyze again                                         |
+| "kullanım sınırı doldu"                   | Claude plan limit reached                 | Wait for the reset or pick another model; finished batches are kept                 |
+| `/categorize` returns 502                 | The provider rejected the request         | Read `[express] error:` and `[categorize] failed:` lines in the proxy logs          |
 | Extension popup says "sessionId boş"     | Settings → sessionId field empty          | Re-paste the session id; the field is required by every API call                    |
 | All charges return `resultCode: 42`      | Operator's sessionid expired              | Re-login to admin-panel.codec.com.tr, grab the new sessionid                        |
 | `chargeOnce` writes "error" to audit log | Network blip or stale session             | The audit row stays; re-click once the underlying issue is resolved                  |
 | Extension says "blocked by CORS"        | `PROXY_ALLOWED_ORIGINS` missing extension | Add `chrome-extension://<id>` (or `chrome-extension://*` in dev) to the proxy `.env` |
+
+## Firm memory
+
+Decisions live in `ai-proxy/data/firma-hafizasi.db`. The file is created on first
+use, is ignored by git and survives reinstalling the extension.
+
+- **Fix a wrong key**: Firma Hafızası → click the key → rename, move or delete.
+  "Geri al" in the notice reverses the last change.
+- **Back up or move to another PC**: stop the proxy and copy the file.
+- **Start over**: stop the proxy and rename the file.
 
 ## Cleaning storage
 
 If you ever need to wipe local state for testing:
 
 ```bash
-# In the popup, History tab → "Geçmişi temizle" — clears audit.v1 only.
-# Settings tab → "Mevcut oturumu sıfırla" — clears session.v1.
+# Gönderim Geçmişi → "Geçmişi sil" — clears audit.v1 only.
+# Verileri Çek → "Listeyi temizle" — clears session.v1.
 # chrome.storage.local.clear() removes everything; do it via DevTools only when developing.
 ```
 

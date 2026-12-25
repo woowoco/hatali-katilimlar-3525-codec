@@ -50,8 +50,8 @@ Two-package monorepo under `E:\P\hatali-katilimlar-assistant`:
    POST /categorize  { items, customers, model }  →  CategorizeResponse
         │                                                  ▲
         │                                                  │
-        │ ③ ai-proxy → MiniMax or Codex CLI               │
-        │  POST /v1/messages or local `codex exec`         ┘
+        │ ③ ai-proxy → Claude CLI (default), MiniMax, Codex│
+        │  local `claude -p`, /v1/messages or `codex exec` ┘
         │
         │ ④ review phase — UI aggregates matches into KeywordRow[]
         │
@@ -63,8 +63,14 @@ Two-package monorepo under `E:\P\hatali-katilimlar-assistant`:
 ```
 
 The AI proxy never sends a Charged request and never holds the user's
-session id. The extension never holds provider credentials. MiniMax uses
-the proxy's API key; Codex uses the locally signed-in Codex CLI account.
+session id. The extension never holds provider credentials. Claude
+and Codex use their locally signed-in CLI accounts; MiniMax uses the proxy's
+API key.
+
+`ai-proxy/src/matcher.ts` reads the SQL LIKE pattern of each catalog row (the
+code people really text), removes opt-out commands and compares spellings by
+typing cost. A guessed spelling is at most `medium` confidence. Claude may
+overrule such a guess, but not literal catalog evidence.
 
 ## Key contracts
 
@@ -160,6 +166,30 @@ extension's `buildKeywordRows()` puts those into a synthetic
 `__codec_fallback__` row pre-pointed at
 `CODEC_ACCOUNT_EU_ID = "00000000-0000-0000-0000-000000000000"` (HAR
 derived).
+
+### AI proxy `/memory` — firm memory
+
+SQLite file `ai-proxy/data/firma-hafizasi.db` (`MEMORY_DB_PATH` overrides it),
+opened with the built-in `node:sqlite`. One table, `firm_keys`. `key` is unique,
+so a text belongs to one firm and a newer decision replaces the older one.
+
+| Request | Effect |
+|---|---|
+| `GET /memory` | `{ entries }`, newest first |
+| `POST /memory` | Add `{ text, accountEuId, accountName }`. 400 if another firm owns the key |
+| `PUT /memory/:id` | Rename or move a key |
+| `POST /memory/remove` | Delete `{ ids }` |
+| `POST /memory/learn` | Record `{ decisions }` from Review, all or nothing |
+
+- **Key** (`matcher.ts::messageKey`): the three fields without opt-out commands,
+  filler words, accents and long numbers. "RET:ycizo" and "YCİZO iptal" share one key.
+  Bare commands, numbers alone and long free text have no key and are skipped.
+- **Precedence**: memory (same text) → keyword rules → local matcher → model.
+  An approval never moves a key the operator corrected or typed by hand.
+- **Model**: the newest 300 decisions are also in Claude's system prompt, so it
+  judges similar misspellings the same way.
+- Recalled matches carry `suggestionSource: "memory"`. Firms missing from the
+  current catalog are not suggested.
 
 ### Local storage
 

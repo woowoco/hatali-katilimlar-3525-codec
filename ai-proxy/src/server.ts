@@ -9,14 +9,16 @@ import express, {
 import { classifyLocally } from "./prompts.js";
 import { categorize } from "./categorize.js";
 import { categorizeWithCodex, getCodexModels } from "./categorize-codex.js";
+import { categorizeWithClaude, CLAUDE_EFFORTS, CLAUDE_MODELS, getClaudeStatus } from "./categorize-claude.js";
+import { memoryOrNull, memoryRoutes } from "./memory-routes.js";
 import type {
   CategorizeRequest,
   ItemMatch,
 } from "./types.js";
 
 const PORT = Number(process.env.PORT ?? 8787);
-const DEFAULT_PROVIDER = process.env.AI_PROVIDER ?? "minimax";
-if (DEFAULT_PROVIDER !== "minimax" && DEFAULT_PROVIDER !== "codex") {
+const DEFAULT_PROVIDER = process.env.AI_PROVIDER?.trim() || "claude";
+if (!["claude", "minimax", "codex"].includes(DEFAULT_PROVIDER)) {
   throw new Error(`unsupported AI_PROVIDER: ${DEFAULT_PROVIDER}`);
 }
 
@@ -62,7 +64,10 @@ const client = process.env.ANTHROPIC_API_KEY
   : null;
 const configuredCodexModel = process.env.CODEX_MODEL?.trim();
 const codexModelId = (slug: string) => `codex:${slug}`;
-const defaultModel = DEFAULT_PROVIDER === "codex"
+const claudeModelId = (slug: string) => `claude:${slug}`;
+const defaultModel = DEFAULT_PROVIDER === "claude"
+  ? claudeModelId(process.env.CLAUDE_MODEL?.trim() || CLAUDE_MODELS[0].slug)
+  : DEFAULT_PROVIDER === "codex"
   ? codexModelId(configuredCodexModel || "gpt-6.1-sol")
   : process.env.PROXY_DEFAULT_MODEL ?? "MiniMax-M3";
 
@@ -100,11 +105,22 @@ app.get("/health", (_req, res) => {
 });
 
 app.get("/models", async (_req, res) => {
-  const codexModels = await getCodexModels().catch((err: unknown) => {
-    if ((err as NodeJS.ErrnoException).code !== "MODULE_NOT_FOUND") throw err;
-    return [];
-  });
+  const [claude, codexModels] = await Promise.all([
+    getClaudeStatus(),
+    getCodexModels().catch((err: unknown) => {
+      // Codex is optional. A broken install must not hide the other models.
+      if ((err as NodeJS.ErrnoException).code !== "MODULE_NOT_FOUND") console.warn("[models] Codex unavailable:", err);
+      return [];
+    }),
+  ]);
   const models = [
+    ...(claude.installed ? CLAUDE_MODELS.map((model) => ({
+      id: claudeModelId(model.slug),
+      label: `Claude aboneliği · ${model.displayName}${claude.loggedIn ? "" : " · giriş gerekli (claude auth login)"}`,
+      reasoningEfforts: CLAUDE_EFFORTS,
+      defaultReasoningEffort: "low",
+      ...(claudeModelId(model.slug) === defaultModel ? { recommended: true } : {}),
+    })) : []),
     ...MINIMAX_MODELS,
     ...codexModels.map((model) => {
       const contextWindowTokens = OPENAI_CONTEXT_WINDOWS[model.slug];
@@ -131,6 +147,8 @@ app.get("/models", async (_req, res) => {
     models,
   });
 });
+
+app.use("/memory", memoryRoutes());
 
 // /categorize streams Server-Sent Events so the extension UI sees
 // per-batch progress instead of waiting silently for the entire
@@ -211,7 +229,7 @@ app.post(["/categorize", "/categorize/local"], async (req: Request, res: Respons
   };
 
   // Heartbeat every 15s — keeps proxies / browsers from killing the
-  // connection while a long MiniMax batch is in flight.
+  // connection while a long model batch is in flight.
   const heartbeat = setInterval(() => {
     if (clientGone || res.writableEnded) return;
     try {
@@ -230,26 +248,33 @@ app.post(["/categorize", "/categorize/local"], async (req: Request, res: Respons
     let partial = false;
     let failedBatches: Array<{ batchIndex: number; error: string }> | undefined;
 
+    // The operator's own decisions come first. Only unknown texts are analyzed.
+    const memory = memoryOrNull();
+    const recalled = memory?.recall(body.items, body.customers) ?? new Map<number, ItemMatch>();
+    // Sent as an extra first batch, which shifts the numbers of the real ones.
+    const shift = recalled.size ? 1 : 0;
+
     const request: CategorizeRequest = {
-      items: body.items,
+      items: body.items.filter((item) => !recalled.has(item.transactionId)),
       customers: body.customers,
       model: body.model,
       reasoningEffort: body.reasoningEffort,
       detailedReview: body.detailedReview === true,
       overrides: body.overrides ?? [],
+      confirmed: memory?.examples(),
     };
     const progress = {
       signal: disconnect.signal,
       onBatchStart: (i: number, total: number, size: number) => {
-        lastTotal = total;
+        lastTotal = total + shift;
 
-        write("batch-start", { i, total, size });
+        write("batch-start", { i: i + shift, total: lastTotal, size });
       },
       onBatchDone: (i: number, total: number, matches: ItemMatch[]) => {
         allMatches.push(...matches);
         write("batch-done", {
-          i,
-          total,
+          i: i + shift,
+          total: total + shift,
           matches,                          // full ItemMatch[] — see header comment
           accumulated: allMatches.length,
         });
@@ -260,26 +285,36 @@ app.post(["/categorize", "/categorize/local"], async (req: Request, res: Respons
         timeoutMs: number,
         consecutiveTimeouts: number,
       ) => {
-        write("batch-timeout", { i, total, timeoutMs, consecutiveTimeouts });
+        write("batch-timeout", { i: i + shift, total: total + shift, timeoutMs, consecutiveTimeouts });
       },
     };
 
     if (req.path === "/categorize/local") {
       progress.onBatchStart(0, 1, request.items.length);
-      const matches = classifyLocally(request.items, request.customers, request.overrides ?? []);
+      const matches = [...recalled.values(), ...classifyLocally(request.items, request.customers, request.overrides ?? [])];
       progress.onBatchDone(0, 1, matches);
       write("done", { model: "yerel", batches: 1, items: matches.length, matches });
       return;
     }
+    const known = [...recalled.values()];
+    if (known.length) {
+      write("batch-start", { i: 0, total: 1, size: known.length });
+      allMatches.push(...known);
+      write("batch-done", { i: 0, total: 1, matches: known, accumulated: known.length });
+    }
+    if (!request.items.length) {
+      write("done", { model: "hafıza", batches: 1, items: known.length, matches: known });
+      return;
+    }
     const selectedModel = request.model ?? defaultModel;
-    const isCodex = selectedModel.startsWith("codex:");
-    const routedRequest = isCodex
-      ? { ...request, model: selectedModel.slice("codex:".length) }
-      : { ...request, model: selectedModel };
-    if (!isCodex && !client) {
+    const [, cli, slug] = /^(claude|codex):(.+)$/.exec(selectedModel) ?? [];
+    const routedRequest = { ...request, model: slug ?? selectedModel };
+    if (!cli && !client) {
       throw new Error("MiniMax is selected, but ANTHROPIC_API_KEY is not configured in the AI proxy.");
     }
-    const result = isCodex
+    const result = cli === "claude"
+      ? await categorizeWithClaude(routedRequest, progress)
+      : cli === "codex"
       ? await categorizeWithCodex(routedRequest, progress)
       : await categorize(client!, routedRequest, progress);
 
@@ -290,7 +325,7 @@ app.post(["/categorize", "/categorize/local"], async (req: Request, res: Respons
       model: result.model,
       batches: lastTotal,
       items: body.items.length,
-      matches: result.matches,
+      matches: [...known, ...result.matches],
       partial,
       ...(failedBatches ? { failedBatches } : {}),
     });
@@ -325,7 +360,8 @@ app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
   res.status(500).json({ error: err.message });
 });
 
-app.listen(PORT, () => {
+// Loopback only. The firm memory has no login, so the network must not reach it.
+app.listen(PORT, process.env.PROXY_HOST ?? "127.0.0.1", () => {
   console.log(`[hatali-proxy] listening on http://localhost:${PORT}`);
   console.log(`[hatali-proxy] default provider: ${DEFAULT_PROVIDER}`);
   console.log(`[hatali-proxy] MiniMax base URL: ${process.env.ANTHROPIC_BASE_URL ?? "(default Anthropic)"}`);

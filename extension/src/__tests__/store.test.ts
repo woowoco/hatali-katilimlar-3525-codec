@@ -26,6 +26,14 @@ describe("extension storage", () => {
     expect(s).toEqual(DEFAULT_SETTINGS);
   });
 
+  it("moves settings stored before the Claude switch once, then respects the operator", async () => {
+    await chrome.storage.local.set({ "settings.v1": { sessionId: "keep", proxyUrl: "http://localhost:9999", model: "MiniMax-M3", clusteringEnabled: false } });
+    const migrated = await loadSettings();
+    expect(migrated).toMatchObject({ sessionId: "keep", proxyUrl: "http://localhost:9999", model: "claude:sonnet", clusteringEnabled: true });
+    await saveSettings({ ...migrated, model: "MiniMax-M3", clusteringEnabled: false });
+    expect(await loadSettings()).toMatchObject({ model: "MiniMax-M3", clusteringEnabled: false });
+  });
+
   it("saveSettings + loadSettings round-trip", async () => {
     await saveSettings({ ...DEFAULT_SETTINGS, sessionId: "abc123", model: "abc-m3" });
     const s = await loadSettings();

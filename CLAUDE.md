@@ -19,10 +19,15 @@ Read that file before touching anything that calls the AI, that calls
 
 ```
 ai-proxy/                  Node.js + Express (TypeScript). :8787.
-                           Uses MiniMax API key or signed-in Codex CLI.
+                           Uses the signed-in Claude Code CLI (default),
+                           a MiniMax API key or the signed-in Codex CLI.
   src/server.ts            Express app + /health /models /categorize
   src/categorize.ts        MiniMax batch LLM caller; retry on 429/5xx
+  src/categorize-claude.ts Claude subscription caller (`claude -p`, no tools)
   src/categorize-codex.ts  Ephemeral, read-only Codex CLI caller
+  src/matcher.ts           Typo-tolerant local keyword matcher
+  src/memory.ts            Firm memory: operator decisions in local SQLite
+  src/memory-routes.ts     /memory CRUD + learn (no session id, no phones)
   src/prompts.ts           System prompt + tool schema + validator (read-only)
   src/mock-server.ts       In-process simulator of admin-panel-api
                            (createApp, startOnRandomPort for tests)
@@ -30,8 +35,10 @@ ai-proxy/                  Node.js + Express (TypeScript). :8787.
   src/types.ts             Shared types; CODEC_ACCOUNT_EU_ID exported here
 
 extension/                 Chrome MV3 (Vite + React 18 + TS). Loads unpacked.
-  src/popup/App.tsx        5-step wizard
-  src/popup/components/    StepIndicator / Settings / Fetch / Analyze / Review / History
+  src/popup/App.tsx        Routes: fetch, analyze, review, memory, history, settings
+  src/popup/components/    Sidebar, one Step* file per route, FirmDialog (every firm choice)
+  src/lib/memory.ts        Client for the proxy's firm memory
+  src/lib/firms.ts         One entry per account, firm search
   src/lib/api.ts           Admin-panel-api client (appid + sessionid)
   src/lib/ai.ts            Proxy client + buildKeywordRows (Codec fallback synthesis)
   src/lib/charger.ts       chargeOnce() — the ONLY write primitive

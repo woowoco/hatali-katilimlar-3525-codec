@@ -1,112 +1,71 @@
 import { NavLink } from "react-router-dom";
-import {
-  CheckSquare,
-  FileText,
-  Settings as SettingsIcon,
-  Sparkles,
-  Zap,
-} from "lucide-react";
+import { BookMarked, CheckSquare, Download, History, Settings as SettingsIcon, ShieldCheck, Sparkles } from "lucide-react";
 import type { ReactNode } from "react";
 import { ProxyStatus } from "./ProxyStatus.js";
+import type { SessionState } from "../../lib/store.js";
 import type { Settings } from "../../types.js";
 import type { Step } from "../App.js";
 
 interface Props {
   reachable: Set<Step>;
+  session: SessionState;
   settings: Settings;
   version: string;
 }
 
 interface NavItem {
   step: Step;
-  path: string;
   label: string;
-  hint: string;
   icon: ReactNode;
 }
 
-const ITEMS: NavItem[] = [
-  {
-    step: "settings",
-    path: "/settings",
-    label: "Ayarlar",
-    hint: "Session, model, audit",
-    icon: <SettingsIcon size={16} />,
-  },
-  {
-    step: "fetch",
-    path: "/fetch",
-    label: "Verileri Çek",
-    hint: "Müşteriler + 3525 listesi",
-    icon: <Zap size={16} />,
-  },
-  {
-    step: "analyze",
-    path: "/analyze",
-    label: "AI ile Eşleştir",
-    hint: "Batch'ler halinde öneri",
-    icon: <Sparkles size={16} />,
-  },
-  {
-    step: "review",
-    path: "/review",
-    label: "İncele & Ücretlendir",
-    hint: "Manuel onay, satır başına",
-    icon: <CheckSquare size={16} />,
-  },
-  {
-    step: "history",
-    path: "/history",
-    label: "Geçmiş / Audit",
-    hint: "Tüm gönderilenler",
-    icon: <FileText size={16} />,
-  },
+const GROUPS: { title: string; items: NavItem[] }[] = [
+  { title: "İş akışı", items: [
+    { step: "fetch", label: "Verileri Çek", icon: <Download size={16} /> },
+    { step: "analyze", label: "Analiz Et", icon: <Sparkles size={16} /> },
+    { step: "review", label: "İncele ve Ücretlendir", icon: <CheckSquare size={16} /> },
+  ] },
+  { title: "Yönetim", items: [
+    { step: "memory", label: "Firma Hafızası", icon: <BookMarked size={16} /> },
+    { step: "history", label: "Gönderim Geçmişi", icon: <History size={16} /> },
+    { step: "settings", label: "Ayarlar", icon: <SettingsIcon size={16} /> },
+  ] },
 ];
 
-export function Sidebar({ reachable, settings, version }: Props) {
+/** Brand, navigation and the status lines that must stay in view. */
+export function Sidebar({ reachable, session, settings, version }: Props) {
+  const done = new Set([...session.chargedIds, ...session.ignoredIds]);
+  const waiting = session.matches?.filter(match => match && !done.has(match.transactionId)).length ?? 0;
+  const counts: Partial<Record<Step, number>> = { fetch: session.items.length, review: waiting };
   return (
     <aside className="app-sidebar">
-      <div className="app-sidebar__inner">
-        <ul className="nav">
-          {ITEMS.map((item) => {
-            const isReachable = reachable.has(item.step);
-            return (
-              <li key={item.step}>
-                <NavLink
-                  to={item.path}
-                  className={({ isActive }) =>
-                    [
-                      "nav__item",
-                      isActive ? "nav__item--active" : "",
-                      !isReachable ? "nav__item--disabled" : "",
-                    ]
-                      .filter(Boolean)
-                      .join(" ")
-                  }
-                  aria-disabled={!isReachable}
-                  onClick={(e) => {
-                    if (!isReachable) e.preventDefault();
-                  }}
-                  title={item.hint}
-                >
-                  <span className="nav__icon">{item.icon}</span>
-                  <span className="nav__text">
-                    <span className="nav__label">{item.label}</span>
-                    <span className="nav__hint">{item.hint}</span>
-                  </span>
-                  <span className="nav__chev" aria-hidden>
-                    ›
-                  </span>
+      <h1 className="app-brand">Hatalı Katılımlar <span>3525</span></h1>
+      <nav aria-label="Ana menü">
+        {GROUPS.map(group => (
+          <div key={group.title} className="nav-group">
+            <h2>{group.title}</h2>
+            {group.items.map(({ step, label, icon }) => {
+              const open = reachable.has(step);
+              return (
+                <NavLink key={step} to={`/${step}`} aria-disabled={!open}
+                  className={({ isActive }) => `nav__item${isActive ? " nav__item--active" : ""}${open ? "" : " nav__item--disabled"}`}
+                  onClick={event => { if (!open) event.preventDefault(); }}
+                  title={open ? undefined : "Önce bir önceki adımı tamamla"}>
+                  {icon}
+                  <span>{label}</span>
+                  {!!counts[step] && <span className="nav__count">{counts[step]!.toLocaleString("tr-TR")}</span>}
                 </NavLink>
-              </li>
-            );
-          })}
-        </ul>
-
-        <div className="app-sidebar__footer">
-          <ProxyStatus proxyUrl={settings.proxyUrl} demoMode={settings.demoMode} />
-          <div className="app-sidebar__version">v{version}</div>
-        </div>
+              );
+            })}
+          </div>
+        ))}
+      </nav>
+      <div className="app-sidebar__footer">
+        {settings.demoMode && <span className="pill warning">Demo modu açık</span>}
+        <ProxyStatus proxyUrl={settings.proxyUrl} demoMode={settings.demoMode} />
+        <span>Model: {settings.model}</span>
+        <span className="app-sidebar__safety"><ShieldCheck size={14} /> Yapay zekâ yalnız önerir, ücretlendirmeyi sen başlatırsın.</span>
+        <span>Sürüm {version}</span>
       </div>
     </aside>
   );

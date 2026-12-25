@@ -14,6 +14,7 @@ const LABELS: Record<Step, string> = {
   fetch: "Çek",
   analyze: "Analiz",
   review: "İncele",
+  memory: "Hafıza",
   history: "Geçmiş",
 };
 

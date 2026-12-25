@@ -3,7 +3,7 @@ import { act, createElement as h, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter, Outlet, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { DEFAULT_SETTINGS, type ItemMatch } from "../types.js";
+import { CODEC_ACCOUNT_EU_ID, DEFAULT_SETTINGS, type ItemMatch } from "../types.js";
 import { EMPTY_SESSION, loadAudit, loadSession, pendingCharges, saveSettings, saveSession } from "../lib/store.js";
 import { StepReview } from "../popup/components/StepReview.js";
 import { ToastProvider } from "../popup/components/Toast.js";
@@ -39,11 +39,30 @@ async function renderReview() {
     children: h(Routes, {}, h(Route, { element: h(Context) }, h(Route, { index: true, element: h(StepReview) }))),
   }))));
 }
+/** Stand-in for the proxy's firm memory. Tests must never reach a real one. */
+const memoryCalls: { path: string; body: any }[] = [];
+let learnResult: object = { changes: [], confirmed: 1, kept: [], skipped: 0 };
+function stubMemory() {
+  memoryCalls.length = 0;
+  learnResult = { changes: [], confirmed: 1, kept: [], skipped: 0 };
+  vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+    const path = new URL(url).pathname;
+    memoryCalls.push({ path, body: init?.body ? JSON.parse(String(init.body)) : undefined });
+    return Response.json(path === "/memory/learn" ? learnResult : path === "/memory" ? { entries: [] } : {});
+  }));
+}
+async function pickFirm(id: string) {
+  await act(async () => mount.querySelector<HTMLElement>('dialog [data-firm="' + id + '"]')!.click());
+}
 async function selectSecond() {
   const row = Array.from(mount.querySelectorAll("tbody tr")).find(r => r.textContent?.includes("#2"))!;
   const section = row.closest("section")!;
   await act(async () => row.querySelector<HTMLButtonElement>('button[aria-label="Seç"]')!.click());
   return Array.from(section.querySelectorAll("button")).find(btn => btn.textContent?.includes("Ücretlendir"))!;
+}
+async function chargeSecond() {
+  const button = await selectSecond();
+  await act(async () => button.click());
 }
 beforeEach(async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -63,6 +82,7 @@ beforeEach(async () => {
     },
   } });
   installChromeMock();
+  stubMemory();
   await saveSettings(settings);
   await saveSession(initial);
   vi.mocked(charged).mockReset().mockResolvedValue({
@@ -116,7 +136,7 @@ describe("manual Review button", () => {
     expect(charged).toHaveBeenCalledTimes(1);
 
     const otherFirm = mount.querySelector<HTMLElement>('section[data-firm-key="' + a + '"]')!;
-    const rules = [...otherFirm.querySelectorAll("button")].find(b => b.textContent?.trim() === "Firma kuralları")!;
+    const rules = [...otherFirm.querySelectorAll("button")].find(b => b.textContent?.trim() === "Firma anahtarları")!;
     await act(async () => rules.click());
     await act(async () => otherFirm.querySelector<HTMLButtonElement>('button[aria-label="Seç"]')!.click());
     const otherCharge = [...otherFirm.querySelectorAll("button")].find(b => b.textContent?.includes("Ücretlendir"))!;
@@ -152,13 +172,123 @@ describe("manual Review button", () => {
     const rows = Array.from(mount.querySelectorAll("tbody tr"));
     expect(rows.map(row => row.querySelector(".tx-id")?.textContent?.trim())).toEqual(["#2"]);
     await act(async () => rows[0].querySelector<HTMLButtonElement>(".tx-firm-picker button")!.click());
-    await act(async () => {
-      const select = mount.querySelector<HTMLSelectElement>(".tx-firm-picker select")!;
-      select.value = a;
-      select.dispatchEvent(new Event("change", { bubbles: true }));
-    });
+    await pickFirm(a);
     expect((await loadSession()).txFirmOverrides[2].accountEuId).toBe(a);
     expect(charged).not.toHaveBeenCalled();
+  });
+
+  it("searches firm names and says where other hits are", async () => {
+    await saveSession({ ...initial,
+      customers: [{ name: "FLO ---- Ayakkabı AŞ (FLO%)", acntEuId: a }, { name: "B", acntEuId: b }],
+      matches: matches.map(m => m.transactionId === 2 ? { ...m, suggestedAccountEuId: null, suggestedAccountName: null, reviewStatus: "incomplete" }
+        : { ...m, suggestedAccountName: "FLO ---- Ayakkabı AŞ (FLO%)" }),
+      items: initial.items.map(i => ({ ...i, keyword2: "INS", msgContent: i.transactionId === 1 ? "x".repeat(90) + " 0388" : "" })),
+      ignoredIds: [3], model: "claude:sonnet" });
+    await renderReview();
+    const type = (text: string) => act(async () => {
+      const input = mount.querySelector<HTMLInputElement>(".toolbar-search input")!;
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, text);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const shown = () => [...mount.querySelectorAll(".review-tx-table .tx-id")].map(cell => cell.textContent?.trim()).filter(id => id?.startsWith("#"));
+    await type("ayakkabi ins");
+    expect(shown()).toEqual(["#1"]);
+    await type("0388");
+    expect(shown()).toEqual(["#1"]);
+    expect(mount.querySelector("td.tx-msg")?.textContent).toContain("0388");
+    await type("ins");
+    const note = mount.querySelector(".search-elsewhere")!;
+    expect(note.textContent).toMatch(/1 kayıt firma kararı bekliyor.*1 kayıt listeden kaldırılmış/);
+    expect(mount.querySelector(".manual-review")).toBeNull();
+    await act(async () => note.querySelector("button")!.click());
+    expect(mount.querySelector<HTMLDetailsElement>(".manual-review")!.open).toBe(true);
+    expect(mount.querySelector(".manual-review")!.textContent).toContain("#2");
+    expect(charged).not.toHaveBeenCalled();
+  });
+
+  it("remembers a correction and takes both back with one click", async () => {
+    learnResult = { changes: [{ entry: { id: 7 }, previous: null }], confirmed: 0, kept: [], skipped: 0 };
+    await renderReview();
+    const row = () => [...mount.querySelectorAll("tbody tr")].find(r => r.textContent?.includes("#2"))!;
+    await act(async () => row().querySelector<HTMLButtonElement>(".tx-firm-picker button")!.click());
+    await pickFirm(a);
+    expect(memoryCalls).toMatchObject([{ path: "/memory/learn", body: { decisions: [
+      { item: { keyword2: "B" }, accountEuId: a, accountName: "A", source: "corrected" }] } }]);
+    expect(JSON.stringify(memoryCalls)).not.toMatch(/phone|sessionid|mock/i);
+
+    await act(async () => [...mount.querySelectorAll("button")].find(btn => btn.textContent === "Geri al")!.click());
+    expect((await loadSession()).txFirmOverrides).toEqual({});
+    expect(memoryCalls[1]).toEqual({ path: "/memory/remove", body: { ids: [7] } });
+    expect(charged).not.toHaveBeenCalled();
+  });
+
+  it("assigns nothing when Enter is pressed before searching", async () => {
+    await renderReview();
+    await act(async () => mount.querySelector<HTMLButtonElement>(".tx-firm-picker button")!.click());
+    const input = mount.querySelector<HTMLInputElement>('dialog input[role="combobox"]')!;
+    const enter = () => act(async () => { input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); });
+    await enter();
+    expect((await loadSession()).txFirmOverrides).toEqual({});
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "b");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await enter();
+    expect((await loadSession()).txFirmOverrides[1].accountEuId).toBe(b);
+  });
+
+  it("moves a record without learning when the checkbox is off", async () => {
+    await renderReview();
+    await act(async () => mount.querySelector<HTMLButtonElement>(".tx-firm-picker button")!.click());
+    await act(async () => mount.querySelector<HTMLInputElement>('dialog input[type="checkbox"]')!.click());
+    await pickFirm(b);
+    expect((await loadSession()).txFirmOverrides[1].accountEuId).toBe(b);
+    expect(memoryCalls).toEqual([]);
+  });
+
+  it("sends records to Codec with one click, without a dialog, learning or a charge", async () => {
+    await renderReview();
+    const codec = () => mount.querySelector(".review-firm-section.codec");
+    const click = (scope: Element, text: string) => act(async () =>
+      [...scope.querySelectorAll("button")].find(btn => btn.textContent === text)!.click());
+    const row = [...mount.querySelectorAll("tbody tr")].find(r => r.textContent?.includes("#2"))!;
+    await click(row, "Codec");
+    expect(mount.querySelector("dialog")).toBeNull();
+    expect((await loadSession()).txFirmOverrides).toMatchObject({ 2: { accountEuId: CODEC_ACCOUNT_EU_ID } });
+    expect(codec()?.textContent).toContain("#2");
+    expect([...codec()!.querySelectorAll("tbody button")].map(btn => btn.textContent)).not.toContain("Codec");
+
+    await click(mount, "Geri al");
+    expect((await loadSession()).txFirmOverrides).toEqual({});
+    for (const box of mount.querySelectorAll<HTMLButtonElement>('[aria-label="Firmanın tümünü seç"]')) await act(async () => box.click());
+    await click(mount.querySelector(".selection-bar")!, "Codec'e ata");
+    expect(Object.values((await loadSession()).txFirmOverrides).map(o => o.accountEuId)).toEqual(Array(3).fill(CODEC_ACCOUNT_EU_ID));
+    expect(memoryCalls).toEqual([]);
+    expect(charged).not.toHaveBeenCalled();
+  });
+
+  it("learns from a successful charge only, and a closed proxy does not disturb it", async () => {
+    vi.mocked(charged).mockResolvedValueOnce({
+      isSuccess: false, resultCode: 1, resultDetails: "Reddedildi", resultObject: false, exceptionInformation: null });
+    await renderReview();
+    await chargeSecond();
+    expect(memoryCalls).toEqual([]);
+
+    vi.mocked(fetch).mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    await chargeSecond();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect((await loadSession()).chargedIds).toEqual([2]);
+    expect((await loadAudit()).map(record => record.status)).toEqual(["error", "success"]);
+    expect(mount.textContent).toContain("Karar hafızaya yazılamadı");
+  });
+
+  it("does not learn texts sent to Codec", async () => {
+    await saveSession({ ...initial, matches: matches.map(match => match.transactionId === 2
+      ? { ...match, reviewStatus: "unmatched" as const, suggestionSource: "model" as const, suggestedAccountEuId: null } : match) });
+    await renderReview();
+    await chargeSecond();
+    expect(charged).toHaveBeenCalledOnce();
+    expect(memoryCalls).toEqual([]);
   });
 
   it("groups saved model proposals by firm and charges only on a manual click", async () => {
@@ -228,11 +358,7 @@ describe("manual Review button", () => {
     const edit = group.querySelector<HTMLButtonElement>("button")!;
     expect(edit.textContent).toBe("2 işleme firma seç");
     await act(async () => edit.click());
-    await act(async () => {
-      const select = group.querySelector("select")!;
-      select.value = b;
-      select.dispatchEvent(new Event("change", { bubbles: true }));
-    });
+    await pickFirm(b);
     const saved = await loadSession();
     expect(saved.txFirmOverrides[1].accountEuId).toBe(b);
     expect(saved.txFirmOverrides[2].accountEuId).toBe(b);

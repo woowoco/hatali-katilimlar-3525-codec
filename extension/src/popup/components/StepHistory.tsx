@@ -5,7 +5,7 @@ import {
   FileText,
   AlertTriangle,
   ShieldCheck,
-  Download,
+  RefreshCw,
   FileJson,
 } from "lucide-react";
 import { clearAudit, loadAudit } from "../../lib/store.js";
@@ -16,6 +16,7 @@ import {
   recordsToJson,
 } from "../../lib/exportAudit.js";
 import type { ChargeRecord } from "../../types.js";
+import { firmParts } from "../../lib/firms.js";
 import type { RouteCtx } from "../App.js";
 import { useToast } from "./Toast.js";
 
@@ -38,10 +39,10 @@ export function StepHistory() {
   );
 
   const handleClear = async () => {
-    if (!confirm(`${records.length} kayıt silinecek. Emin misin?`)) return;
+    if (!confirm(`${records.length} gönderim kaydı kalıcı olarak silinsin mi?`)) return;
     await clearAudit();
     setRecords([]);
-    toast.push("Audit log temizlendi", "info");
+    toast.push("Gönderim geçmişi temizlendi", "info");
   };
 
   const refresh = async () => {
@@ -74,51 +75,23 @@ export function StepHistory() {
 
   return (
     <div className="section">
-      <h2>Geçmiş / Audit Log</h2>
-      <p className="muted">
-        Tüm ücretlendirme istekleri burada saklanır. <code className="kbd">chrome.storage.local</code>{" "}
-        üzerinde tutulur; tarayıcıyı silmediğin sürece kayıtlar kalır. İstersen JSON veya CSV
-        olarak dışa aktarabilirsin.
+      <h2>Gönderim Geçmişi</h2>
+      <p className="page-intro">
+        {records.length.toLocaleString("tr-TR")} gönderim: {successCount.toLocaleString("tr-TR")} başarılı, {errorCount.toLocaleString("tr-TR")} hatalı. Kayıtlar bu tarayıcıda saklanır.
       </p>
 
-      <div className="summary">
-        <div>
-          <div className="num">{records.length.toLocaleString("tr-TR")}</div>
-          <div className="lbl">toplam kayıt</div>
+      <div className="filter-bar">
+        <div className="segmented" role="group" aria-label="Sonuç filtresi">
+          {(["all", "success", "error"] as const).map((f) => (
+            <button key={f} aria-pressed={filter === f} onClick={() => setFilter(f)}>
+              {f === "all" ? "Tümü" : f === "success" ? "Başarılı" : "Hatalı"}
+            </button>
+          ))}
         </div>
-        <div>
-          <div className="num" style={{ color: "var(--success)" }}>
-            {successCount.toLocaleString("tr-TR")}
-          </div>
-          <div className="lbl">başarılı</div>
-        </div>
-        <div>
-          <div
-            className="num"
-            style={{
-              color: errorCount > 0 ? "var(--danger)" : "var(--text-0)",
-            }}
-          >
-            {errorCount.toLocaleString("tr-TR")}
-          </div>
-          <div className="lbl">hata</div>
-        </div>
-      </div>
-
-      <div className="toolbar toolbar--audit" style={{ marginBottom: 12 }}>
-        {(["all", "success", "error"] as const).map((f) => (
-          <button
-            key={f}
-            onClick={() => setFilter(f)}
-            className={filter === f ? "primary" : ""}
-          >
-            {f === "all" ? "Tümü" : f === "success" ? "Başarılı" : "Hata"}
-          </button>
-        ))}
         <button onClick={refresh} disabled={records.length === 0}>
-          <Download size={11} /> Yenile
+          <RefreshCw size={14} /> Yenile
         </button>
-        <div className="export-group">
+        <div className="actions">
           <button
             onClick={handleExportJson}
             disabled={records.length === 0}
@@ -137,9 +110,9 @@ export function StepHistory() {
         <button
           onClick={handleClear}
           disabled={records.length === 0}
-          title="Tüm audit logu sil"
+          className="danger"
         >
-          <Trash2 size={11} /> Temizle
+          <Trash2 size={14} /> Geçmişi sil
         </button>
       </div>
 
@@ -148,18 +121,18 @@ export function StepHistory() {
           <FileText size={32} className="icon" />
           <div className="title">Henüz kayıt yok</div>
           <div className="hint">
-            İncele sekmesinden bir satırı ücretlendirince burada görünür.
+            İnceleme ekranından gönderdiğin ücretlendirmeler burada görünür.
           </div>
         </div>
       ) : (
-        <div style={{ overflowX: "auto", border: "1px solid var(--border)", borderRadius: "var(--radius-lg)" }}>
+        <div className="table-wrap">
           <table className="audit-table">
             <thead>
               <tr>
                 <th style={{ width: 30 }}></th>
                 <th>Kayıt</th>
                 <th>Firma</th>
-                <th>Tx id</th>
+                <th>İşlem no</th>
                 <th>Sonuç</th>
                 <th style={{ width: 150 }}>Tarih</th>
               </tr>
@@ -179,7 +152,7 @@ export function StepHistory() {
                       )}
                     </td>
                     <td>{formatIds(r)}</td>
-                    <td>{r.accountName || "(?)"}</td>
+                    <td>{firmParts(r.accountName).head}</td>
                     <td className="mono">
                       {r.transactionIds.slice(0, 6).join(", ")}
                       {r.transactionIds.length > 6 &&

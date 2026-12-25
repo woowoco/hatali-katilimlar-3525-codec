@@ -6,6 +6,7 @@ import type {
   UnmatchedItem,
 } from "./types.js";
 import { CODEC_ACCOUNT_EU_ID, CODEC_ACCOUNT_NAME } from "./types.js";
+import { buildKeywordMatcher, isEverydayKeyword, type KeywordCandidate } from "./matcher.js";
 
 /**
  * Per-call batch size. Tuned empirically against MiniMax-M3 with the
@@ -125,6 +126,26 @@ export function planBatches(items: UnmatchedItem[], customers: Customer[], rules
   return [...narrowBatches.slice(0, -1), ...chunkItems([...wide, ...narrowBatches.at(-1)!])];
 }
 
+/**
+ * People text ID, phone and card numbers to 3525. They never identify a firm,
+ * so no provider receives them. Short codes such as 3525 stay readable.
+ */
+export function maskNumbers(value: string | undefined): string {
+  return (value ?? "").replace(/\d(?:[ ]?\d){6,}/g, "#######");
+}
+
+/** Catalog clues for one record, as catalog numbers. Never a restriction. */
+export function catalogClues(item: UnmatchedItem, customers: Customer[], rules: KeywordOverride[]): { index: number; clue: string }[] {
+  const { hits, near } = buildEvidenceIndex(customers, rules)(item);
+  const clues = new Map<string, string>();
+  for (const hit of hits) if (hit.term && hit.id !== CODEC_ACCOUNT_EU_ID && !clues.has(hit.id)) clues.set(hit.id, hit.keyword ?? hit.term);
+  for (const look of near) if (!clues.has(look.id)) clues.set(look.id, look.keyword);
+  return [...clues].slice(0, 6).flatMap(([id, clue]) => {
+    const index = customers.findIndex(customer => customer.acntEuId === id) + 1;
+    return index ? [{ index, clue }] : [];
+  });
+}
+
 export function buildUserPrompt(
   customers: Customer[],
   items: UnmatchedItem[],
@@ -148,8 +169,9 @@ export function buildUserPrompt(
   const evidence = detailedReview ? buildEvidenceIndex(customers, overrides) : undefined;
   const itemLines = items.map(it => {
     const ids = scope?.get(it.transactionId);
-    const fields = JSON.stringify({ kw1: it.keyword1, kw2: it.keyword2, body: it.msgContent });
-    const hints = evidence && formatCatalogHints(evidence(it).hits, indices);
+    const fields = JSON.stringify({ kw1: maskNumbers(it.keyword1), kw2: maskNumbers(it.keyword2), body: maskNumbers(it.msgContent) });
+    const signals = evidence?.(it);
+    const hints = signals && formatCatalogHints(signals.hits, indices, signals.near);
     return `tx=${it.transactionId} | ${fields}${ids ? " | candidates=" + [...ids].map(id => indices.get(id)).join(",") : ""}${hints ? " | catalogHints=" + hints : ""}`;
   });
   const sections = [
@@ -405,25 +427,6 @@ export interface ValidateResult {
  * - Auto-promotes 'no firm' cases (`suggestedAccountEuId === null`) so the
  *   UI renders them under "Codec'e ücretlendir".
  */
-// Adjacent transpositions cost one edit, like a dropped or mistyped letter.
-function keywordDistance(left: string, right: string): number {
-  let previous = Array.from({ length: right.length + 1 }, (_, index) => index);
-  let earlier = previous;
-  for (let i = 1; i <= left.length; i++) {
-    const row = [i];
-    for (let j = 1; j <= right.length; j++) {
-      row[j] = Math.min(previous[j] + 1, row[j - 1] + 1,
-        previous[j - 1] + Number(left[i - 1] !== right[j - 1]));
-      if (i > 1 && j > 1 && left[i - 1] === right[j - 2] && left[i - 2] === right[j - 1]) {
-        row[j] = Math.min(row[j], earlier[j - 2] + 1);
-      }
-    }
-    earlier = previous;
-    previous = row;
-  }
-  return previous[right.length];
-}
-
 // Operator-confirmed short codes and input variants. Canonical account IDs
 // are always resolved from the current catalog, never kept in this table.
 const OPERATOR_KEYWORD_ALIASES = new Map([
@@ -443,9 +446,12 @@ interface EvidenceHit {
   modelOnly?: boolean;
   compound?: boolean;
   spelling?: boolean;
+  weak?: boolean;
+  /** Catalog keyword that a misspelled text was read as. */
+  keyword?: string;
 }
 
-function formatCatalogHints(hits: EvidenceHit[], indices: ReadonlyMap<string, number>): string {
+function formatCatalogHints(hits: EvidenceHit[], indices: ReadonlyMap<string, number>, near: KeywordCandidate[] = []): string {
   const seen = new Set<string>();
   const hints = hits.filter(hit => hit.id !== CODEC_ACCOUNT_EU_ID && hit.term)
     .sort((a, b) => Number(b.direct === true) - Number(a.direct === true) || Number(b.strong) - Number(a.strong))
@@ -458,10 +464,32 @@ function formatCatalogHints(hits: EvidenceHit[], indices: ReadonlyMap<string, nu
     .slice(0, 12)
     .map(hit => ({ candidate: indices.get(hit.id), field: hit.field, clue: hit.term,
       evidence: hit.compound ? "combined" : hit.direct ? "direct" : hit.spelling ? "spelling" : "text" }));
+  const listed = new Set(hits.map(hit => hit.id));
+  for (const look of near) {
+    if (listed.has(look.id) || !indices.has(look.id)) continue;
+    hints.push({ candidate: indices.get(look.id), field: look.field, clue: look.term, evidence: "similar to " + look.keyword });
+  }
   return hints.length ? JSON.stringify(hints) : "";
 }
 
-function buildEvidenceIndex(customers: Customer[], rules: KeywordOverride[]) {
+type EvidenceIndex = ReturnType<typeof createEvidenceIndex>;
+const evidenceIndexes = new WeakMap<Customer[], WeakMap<KeywordOverride[], EvidenceIndex>>();
+
+/** One index per request: every batch passes the same catalog and rule arrays. */
+function buildEvidenceIndex(customers: Customer[], rules: KeywordOverride[]): EvidenceIndex {
+  let byRules = evidenceIndexes.get(customers);
+  if (!byRules) evidenceIndexes.set(customers, byRules = new WeakMap());
+  let index = byRules.get(rules);
+  if (!index) byRules.set(rules, index = createEvidenceIndex(customers, rules));
+  return index;
+}
+
+/** "m s n z" is a word with lost letters, not the keyword M&S. */
+function brokenLetters(tokens: string, term: string): boolean {
+  return /^\p{L}(?: \p{L})+$/u.test(term) && new RegExp(`(?: \\p{L} ${term} | ${term} \\p{L} )`, "u").test(tokens);
+}
+
+function createEvidenceIndex(customers: Customer[], rules: KeywordOverride[]) {
   const names = new Map<string, Customer[]>();
   const normalize = (s: string) => s.toLocaleLowerCase("tr-TR").replace(/[^\p{L}\p{N}]+/gu, " ").trim();
   const generic = /^(iptal|ıptal|evet|hayır|hayir|ödeme|odeme|onay|ret)$/iu;
@@ -470,9 +498,8 @@ function buildEvidenceIndex(customers: Customer[], rules: KeywordOverride[]) {
   const foldedAliases = new Map<string, Map<string, Set<string>>>();
   const compactAliases = new Map<string, Set<string>>();
   const cancellationAccounts = new Map<string, Set<string>>();
-  const spellingByLength = new Map<number, Set<string>>();
   const operatorAliases = new Map<string, Set<string>>();
-  const shortCatalogCodes = new Map<string, Set<string>>();
+  const matchKeywords = buildKeywordMatcher(customers);
   for (const customer of customers) {
     const key = customer.name.trim().toLowerCase();
     names.set(key, [...(names.get(key) ?? []), customer]);
@@ -483,19 +510,6 @@ function buildEvidenceIndex(customers: Customer[], rules: KeywordOverride[]) {
       const ids = operatorAliases.get(variant) ?? new Set<string>();
       ids.add(customer.acntEuId);
       operatorAliases.set(variant, ids);
-    }
-    const pattern = /\s+\(([^()]*)\)\s*$/.exec(customer.name)?.[1];
-    const shortCodes = new Set([code]);
-    // Expand simple class variants like LC[WV]%, without executing catalog patterns.
-    if (pattern && /^[a-z]{1,4}\[[a-z]{1,5}\]%?$/i.test(pattern)) {
-      const [prefix, alternatives] = pattern.toLowerCase().split("[");
-      for (const letter of alternatives.split("]")[0]) shortCodes.add(prefix + letter);
-    }
-    for (const nickname of shortCodes) {
-      if (!/^[a-z]{3,5}$/.test(nickname)) continue;
-      const ids = shortCatalogCodes.get(nickname) ?? new Set<string>();
-      ids.add(customer.acntEuId);
-      shortCatalogCodes.set(nickname, ids);
     }
     const cancellation = /^([a-z]{2,})iptal$/.exec(code);
     if (cancellation) {
@@ -524,11 +538,6 @@ function buildEvidenceIndex(customers: Customer[], rules: KeywordOverride[]) {
         const compactIds = compactAliases.get(compact) ?? new Set<string>();
         compactIds.add(customer.acntEuId);
         compactAliases.set(compact, compactIds);
-        if (/^[a-z]{6,32}$/.test(compact)) {
-          const terms = spellingByLength.get(compact.length) ?? new Set<string>();
-          terms.add(compact);
-          spellingByLength.set(compact.length, terms);
-        }
       }
     }
   }
@@ -537,28 +546,13 @@ function buildEvidenceIndex(customers: Customer[], rules: KeywordOverride[]) {
     const firm = firms.length === 1 ? firms[0] : undefined;
     return { rule, id: firm && (!rule.acntEuId || rule.acntEuId === firm.acntEuId) ? firm.acntEuId : null };
   });
-  const spellingCache = new Map<string, Set<string>>();
-  const spellingCandidates = (term: string): Set<string> => {
-    const cached = spellingCache.get(term);
-    if (cached) return cached;
-    let bestDistance = 3;
-    const bestIds = new Set<string>();
-    for (let length = term.length - 2; length <= term.length + 2; length++) {
-      for (const alias of spellingByLength.get(length) ?? []) {
-        const distance = keywordDistance(term, alias);
-        const allowTwo = Math.min(term.length, alias.length) >= 8 && term.slice(0, 3) === alias.slice(0, 3);
-        if (distance > bestDistance || distance > (allowTwo ? 2 : 1)) continue;
-        if (distance < bestDistance) bestIds.clear();
-        bestDistance = distance;
-        for (const id of compactAliases.get(alias) ?? []) bestIds.add(id);
-      }
-    }
-    spellingCache.set(term, bestIds);
-    return bestIds;
-  };
   return (item: UnmatchedItem) => {
     const hits: EvidenceHit[] = [];
     let stale = false;
+    const ruled = new Set<string>();
+    const { best, near } = matchKeywords(item);
+    // An everyday word such as "bilgi" is a firm only when the matcher agrees.
+    const plausible = (id: string, term: string) => !isEverydayKeyword(term) || best.some(hit => hit.id === id);
     // Opt-out catalog codes can arrive as a brand and an action in two fields.
     // Only accept a leading 0 as O in that brand slot and with a catalog-backed action.
     const marker = fold(normalize(item.keyword1 ?? ""));
@@ -583,7 +577,7 @@ function buildEvidenceIndex(customers: Customer[], rules: KeywordOverride[]) {
       const tokens = " " + normalized + " ";
       for (const token of new Set(normalized.split(" "))) {
         for (const { id, term } of aliasesByToken.get(token) ?? []) {
-          if (tokens.includes(" " + term + " ")) hits.push({ id, field, term, strong: true, direct: term === normalized });
+          if (tokens.includes(" " + term + " ") && !brokenLetters(tokens, term) && plausible(id, fold(term))) hits.push({ id, field, term, strong: true, direct: term === normalized });
         }
       }
       const exactTerms = new Set(hits.filter(hit => hit.field === field).map(hit => fold(hit.term)));
@@ -598,7 +592,7 @@ function buildEvidenceIndex(customers: Customer[], rules: KeywordOverride[]) {
       for (const token of new Set(folded.split(" "))) {
         for (const [term, ids] of foldedAliases.get(token) ?? []) {
           if (exactTerms.has(term) || !padded.includes(" " + term + " ")) continue;
-          for (const id of ids) hits.push({ id, field, term, strong: ids.size === 1, folded: true });
+          for (const id of ids) if (plausible(id, term)) hits.push({ id, field, term, strong: ids.size === 1, folded: true });
         }
       }
       // Joined or separated tokens are weaker evidence. A model may confirm
@@ -607,7 +601,7 @@ function buildEvidenceIndex(customers: Customer[], rules: KeywordOverride[]) {
       for (const term of tokensToJoin) {
         const ids = compactAliases.get(term);
         if (!ids || hits.some(hit => hit.field === field && fold(hit.term).replaceAll(" ", "") === term)) continue;
-        for (const id of ids) hits.push({ id, field, term, strong: false, modelOnly: ids.size === 1 });
+        for (const id of ids) if (plausible(id, term)) hits.push({ id, field, term, strong: false, modelOnly: ids.size === 1 });
       }
       const text = raw.toLowerCase();
       for (const { rule, id } of prepared) {
@@ -616,33 +610,33 @@ function buildEvidenceIndex(customers: Customer[], rules: KeywordOverride[]) {
           if (!kw) continue;
           if (rule.matchMode === "exact" ? text.trim() !== kw : !text.includes(kw)) continue;
           if (!id) stale = true;
-          else hits.push({ id, field, term: generic.test(kw) ? "" : normalize(word),
-            strong: rule.matchMode === "exact" || tokens.includes(" " + normalize(word) + " "),
-            direct: rule.matchMode === "exact" && !generic.test(kw) });
+          else {
+            if (!generic.test(kw)) ruled.add(id);
+            // A distinctive fragment the operator chose is as good as a whole word.
+            hits.push({ id, field, term: generic.test(kw) ? "" : normalize(word),
+              strong: rule.matchMode === "exact" || kw.length >= 4 || tokens.includes(" " + normalize(word) + " "),
+              direct: rule.matchMode === "exact" && !generic.test(kw) });
+          }
         }
       }
     }
-    // Only compare whole keywords with catalog aliases, and only without
-    // an existing explicit hit. Do not infer firms from numbers or prose.
-    if (hits.length === 0 && !stale) {
-      for (const field of ["keyword1", "keyword2"] as const) {
-        const term = fold(normalize(item[field] ?? "")).replaceAll(" ", "");
-        if (!/^[a-z]{3,32}$/.test(term) || generic.test(term)) continue;
-        const bestIds = term.length >= 6 ? spellingCandidates(term) : new Set<string>();
-        if (term.length < 6) {
-          for (let index = 0; index < term.length - 1; index++) {
-            const swapped = term.slice(0, index) + term[index + 1] + term[index] + term.slice(index + 2);
-            for (const id of shortCatalogCodes.get(swapped) ?? []) bestIds.add(id);
-          }
-        }
-        for (const id of bestIds) hits.push({
-          id, field, term, strong: bestIds.size === 1, spelling: true,
-        });
-      }
+    // Typo-tolerant matching is a fallback. Literal evidence and operator
+    // rules always come first.
+    if (!stale && !ruled.size && !hits.some(hit => hit.term && hit.strong)) {
+      for (const { id, field, term, distance, weak, keyword } of best) hits.push({
+        id, field, term, keyword, strong: best.length === 1, spelling: true, direct: distance === 0, weak,
+      });
+    }
+    // A rule can settle which of several accounts sharing a keyword is meant.
+    const [chosen] = ruled;
+    if (ruled.size === 1 && hits.some(hit => hit.id !== chosen) && hits.some(hit => hit.id === chosen && hit.term)) {
+      const shared = new Set(hits.filter(hit => hit.id === chosen).map(hit => hit.field + "|" + hit.term));
+      const settled = hits.filter(hit => hit.id === chosen || !shared.has(hit.field + "|" + hit.term));
+      hits.splice(0, hits.length, ...settled);
     }
     return {
       ids: new Set(hits.map(h => h.id)), stale,
-      hit: hits.find(h => h.term && h.strong), hits,
+      hit: hits.find(h => h.term && h.strong), hits, near,
       supports(id: string, field: MatchField, quote: string) {
         const normalizedQuote = normalize(quote);
         return hits.some(h => {
@@ -695,10 +689,10 @@ export function classifyLocally(items: UnmatchedItem[], customers: Customer[], r
       suggestedAccountEuId: firm?.acntEuId ?? null, suggestedAccountName: firm?.name ?? null,
       reviewStatus: firm ? "suggested" : ids.size > 1 ? "conflict" : "incomplete",
       ...(ids.size > 1 ? { candidateAccountIds: [...ids].sort() } : {}),
-      keywordGroup: normalizeGroup(hit?.term), confidence: firm ? (hit?.spelling ? "medium" : "high") : "low",
+      keywordGroup: normalizeGroup(hit?.term), confidence: firm ? ((hit?.spelling && !hit.direct) || hit?.weak ? "medium" : "high") : "low",
       reasoning: firm ? (hit?.compound
         ? "İki anahtar kelime birlikte tek bir katalog hesabına uyuyor."
-        : hit?.spelling ? "Anahtar kelimedeki yazım farkı tek katalog firmasıyla eşleşti." : "Tek firmaya ait katalog veya kural kanıtı bulundu.") :
+        : hit?.spelling && !hit.direct ? `"${hit.term.toUpperCase()}" yazımı katalogdaki ${hit.keyword?.toUpperCase() ?? "firma"} anahtar kelimesine benziyor.` : "Tek firmaya ait katalog veya kural kanıtı bulundu.") :
         stale ? "Kural güncel katalogda doğrulanamadı." : ids.size > 1 ? "Birden fazla firma kanıtı var." : "Yerel kanıt yetersiz.",
     };
   });
@@ -719,6 +713,8 @@ export function validateMatches(
   overrides: KeywordOverride[] = [],
   scope?: CandidateScope,
   detailedReview = false,
+  /** Let the model overrule guessed spellings. Measured for Claude only. */
+  trustModelOnTypos = false,
 ): ValidateResult {
   const inputById = new Map(items.map(i => [i.transactionId, i]));
   const byUuid = new Map([...customers].reverse().map(c => [c.acntEuId, c]));
@@ -786,7 +782,10 @@ export function validateMatches(
       const direct = signals.hits.find(hit => hit.id === local?.acntEuId && hit.direct);
       const keywordHit = signals.hits.find(hit => hit.id === local?.acntEuId && hit.strong && hit.term &&
         hit.field !== "msgContent");
-      const recovery = !signals.stale && local?.acntEuId !== CODEC_ACCOUNT_EU_ID ? direct ?? keywordHit : undefined;
+      // Literal catalog evidence may always correct the model.
+      const guessed = (hit: EvidenceHit) => trustModelOnTypos && hit.spelling && !hit.direct;
+      const recovery = !signals.stale && local?.acntEuId !== CODEC_ACCOUNT_EU_ID
+        ? direct ?? (keywordHit && !guessed(keywordHit) ? keywordHit : undefined) : undefined;
       const knownCandidate = modelFirm && signals.ids.has(modelFirm.acntEuId);
       const supported = modelFirm && cited && signals.supports(modelFirm.acntEuId, matchedField, value);
       const distinctive = cited && hasDistinctiveText(value);
@@ -796,11 +795,11 @@ export function validateMatches(
         firm = local;
         matchedField = recovery.field;
         value = item[matchedField] ?? "";
-        localConfidence = recovery.spelling && !recovery.direct ? "medium" : "high";
+        localConfidence = (recovery.spelling && !recovery.direct) || recovery.weak ? "medium" : "high";
         reason = recovery.compound ? "İki anahtar kelime birlikte katalogdaki bu firmayı gösteriyor."
           : "Anahtar kelime güncel katalogda bu firmayı destekliyor.";
       } else if (modelFirm && (supported || (distinctive &&
-          (knownCandidate || (reason.trim() && !signals.hits.some(hit => hit.strong || hit.spelling)))))) {
+          (knownCandidate || (reason.trim() && !signals.hits.some(hit => (hit.strong || hit.spelling) && !guessed(hit))))))) {
         suggestionSource = "model";
         if (!reason.trim()) reason = "Model tam katalogdan bu firmayı önerdi.";
       } else if (modelFirm && [item.keyword1, item.keyword2, item.msgContent].some(hasDistinctiveText)) {
@@ -860,7 +859,8 @@ export function validateMatches(
       keywordGroup: normalizeGroup(typeof m.keywordGroup === "string" ? m.keywordGroup : value),
       suggestedAccountEuId: firm?.acntEuId ?? null,
       suggestedAccountName: firm?.name ?? null,
-      confidence: localConfidence ?? (!suggestionSource && (m.confidence === "high" || m.confidence === "medium") ? m.confidence : "low"),
+      confidence: localConfidence ?? modelConfidence(m.confidence, suggestionSource, detailedReview,
+        firm !== undefined && signals.supports(firm.acntEuId, matchedField, value)),
       reasoning: reason,
     });
   }
@@ -877,6 +877,19 @@ export function validateMatches(
   }
 
   return { cleaned, missing, invalid };
+}
+
+/**
+ * A model may be sure of a firm the catalog cannot confirm (REEBOK → RBK).
+ * Such a suggestion is never shown as "high"; the operator should look at it.
+ */
+function modelConfidence(
+  claimed: unknown, source: ItemMatch["suggestionSource"], detailedReview: boolean, supported: boolean,
+): ItemMatch["confidence"] {
+  if (claimed !== "high" && claimed !== "medium") return "low";
+  if (!source) return claimed;
+  if (!detailedReview) return "low";
+  return supported ? claimed : "medium";
 }
 
 /**

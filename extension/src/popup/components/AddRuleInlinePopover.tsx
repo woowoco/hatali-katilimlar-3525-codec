@@ -1,13 +1,13 @@
-import { useEffect, useRef, useState } from "react";
-import { BookPlus, X, Save } from "lucide-react";
+import { useMemo, useState } from "react";
+import { Save } from "lucide-react";
+import { firmDirectory, firmParts } from "../../lib/firms.js";
 import { loadOverrides, saveOverrides } from "../../lib/store.js";
 import type {
   Customer,
   KeywordOverride,
-  MatchField,
   OverrideMatchMode,
 } from "../../types.js";
-import { CODEC_ACCOUNT_NAME } from "../../types.js";
+import { Modal } from "./Modal.js";
 
 interface AddRuleInlinePopoverProps {
   /**
@@ -16,8 +16,6 @@ interface AddRuleInlinePopoverProps {
    * rule ("tx=1001, AI suggested Garanti").
    */
   transactionId: number;
-  /** Field the AI matched on (for the tooltip + default keyword). */
-  matchedField: MatchField;
   /**
    * The literal value the AI matched against. Pre-fills the keyword
    * input — operators usually open the popover because AI routed this
@@ -33,13 +31,7 @@ interface AddRuleInlinePopoverProps {
   /** Optional callback after the rule was successfully saved. */
   onSaved?: (rule: KeywordOverride) => void;
   /** Optional callback to close the popover from the parent. */
-  onClose?: () => void;
-  /**
-   * Render position hint. The default "inline" anchors the popover
-   * below the trigger button. "modal" centers it (used rarely — only
-   * when the row was deleted mid-edit and there's no anchor).
-   */
-  variant?: "inline" | "modal";
+  onClose: () => void;
 }
 
 /**
@@ -49,65 +41,34 @@ interface AddRuleInlinePopoverProps {
  * suggestion — so the operator can mostly just confirm and save.
  *
  * Persistence: `saveOverrides` → `chrome.storage.local["overrides.v2"]`.
- * Every other surface (`OverrideEditor` in /fetch, `FirmOverrideMini`
+ * Every other surface (`OverrideEditor` in /memory, `FirmKeys`
  * in /review) subscribes to that key, so the new rule shows up
  * everywhere immediately.
  *
  * Safety contract: this component NEVER calls `chargeOnce`. It only
  * persists operator-typed rules. Charging is still gated to the
- * `Seçili (N) Ücretlendir` button onClick in `FirmSectionView`.
+ * `Ücretlendir (N)` button onClick in `FirmSectionView`.
  */
 export function AddRuleInlinePopover({
   transactionId,
-  matchedField,
   matchedValue,
   suggestedAccountName,
   suggestedAccountEuId,
   customers,
   onSaved,
   onClose,
-  variant = "inline",
 }: AddRuleInlinePopoverProps) {
-  // Default firm = AI's suggestion. Fall back to the first customer
-  // when the AI returned null (Codec fallback or no confident match).
-  const initialFirmIdx = (() => {
-    if (suggestedAccountEuId) {
-      const i = customers.findIndex((c) => c.acntEuId === suggestedAccountEuId);
-      if (i >= 0) return i;
-    }
-    if (suggestedAccountName) {
-      const norm = (s: string) => s.trim().toLowerCase();
-      const i = customers.findIndex(
-        (c) => norm(c.name) === norm(suggestedAccountName),
-      );
-      if (i >= 0) return i;
-    }
-    return customers.length > 0 ? 0 : -1;
-  })();
-
-  const [firmIdx, setFirmIdx] = useState<number>(initialFirmIdx);
-  const [keyword, setKeyword] = useState<string>(matchedValue);
+  const firms = useMemo(() => firmDirectory(customers), [customers]);
+  // No suggestion means no preselection: a default firm would invite a wrong rule.
+  const [firmId, setFirmId] = useState(() =>
+    (firms.find(firm => firm.id === suggestedAccountEuId) ?? firms.find(firm => firm.name === suggestedAccountName))?.id ?? "");
+  // A whole message never repeats, so only a short value is a useful keyword.
+  const [keyword, setKeyword] = useState<string>(matchedValue.length <= 30 ? matchedValue : "");
   const [matchMode, setMatchMode] = useState<OverrideMatchMode>("contains");
   const [notes, setNotes] = useState<string>(
-    `tx=${transactionId}, AI suggested ${
-      suggestedAccountName ?? CODEC_ACCOUNT_NAME
-    } (${matchedField}=${matchedValue})`,
+    `#${transactionId}, ilk öneri: ${suggestedAccountName ? firmParts(suggestedAccountName).head : "yok"}`,
   );
   const [saving, setSaving] = useState(false);
-
-  const popoverRef = useRef<HTMLDivElement>(null);
-  const firstFieldRef = useRef<HTMLSelectElement>(null);
-
-  // Auto-focus the firm dropdown when the popover opens. Escape closes
-  // it without saving.
-  useEffect(() => {
-    firstFieldRef.current?.focus();
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose?.();
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, [onClose]);
 
   const save = async () => {
     if (saving) return;
@@ -118,7 +79,7 @@ export function AddRuleInlinePopover({
       .map((k) => k.trim())
       .filter(Boolean);
     if (kws.length === 0) return;
-    const firm = firmIdx >= 0 ? customers[firmIdx] : null;
+    const firm = firms.find(entry => entry.id === firmId);
     if (!firm) return;
     setSaving(true);
     try {
@@ -129,7 +90,7 @@ export function AddRuleInlinePopover({
       // we create a new rule carrying every keyword.
       const existingIdx = all.findIndex(
         (r) =>
-          (r.acntEuId ?? null) === firm.acntEuId &&
+          (r.acntEuId ?? null) === firm.id &&
           (r.matchMode ?? "contains") === matchMode,
       );
       let rule: KeywordOverride;
@@ -140,7 +101,7 @@ export function AddRuleInlinePopover({
         if (additions.length === 0) {
           // Nothing new to add — just close (idempotent).
           onSaved?.(existing);
-          onClose?.();
+          onClose();
           return;
         }
         rule = { ...existing, keywords: [...existing.keywords, ...additions] };
@@ -149,7 +110,7 @@ export function AddRuleInlinePopover({
         rule = {
           id: `ov-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
           accountName: firm.name,
-          acntEuId: firm.acntEuId,
+          acntEuId: firm.id,
           keywords: kws,
           matchMode,
           notes: notes.trim() || undefined,
@@ -158,7 +119,7 @@ export function AddRuleInlinePopover({
       }
       await saveOverrides(all);
       onSaved?.(rule);
-      onClose?.();
+      onClose();
     } finally {
       setSaving(false);
     }
@@ -171,192 +132,31 @@ export function AddRuleInlinePopover({
     }
   };
 
-  const containerStyle: React.CSSProperties =
-    variant === "modal"
-      ? {
-          position: "fixed",
-          inset: 0,
-          background: "rgba(0,0,0,0.45)",
-          display: "grid",
-          placeItems: "center",
-          zIndex: 1000,
-        }
-      : {
-          position: "absolute",
-          right: 0,
-          top: "calc(100% + 4px)",
-          width: 320,
-          zIndex: 50,
-        };
-
   return (
-    <div style={containerStyle} onMouseDown={(e) => {
-      // Click-outside closes (variant=modal). For inline, the parent's
-      // button click toggles open/close, so we don't auto-close here.
-      if (variant === "modal" && e.target === e.currentTarget) onClose?.();
-    }}>
-      <div
-        ref={popoverRef}
-        className="add-rule-popover"
-        role="dialog"
-        aria-label="Sabit kural oluştur"
-        style={
-          variant === "modal"
-            ? {
-                width: 340,
-                background: "var(--bg-1, #1a1a1a)",
-                border: "1px solid var(--border)",
-                borderRadius: 8,
-                padding: 12,
-                boxShadow: "0 8px 32px rgba(0,0,0,0.4)",
-              }
-            : {
-                background: "var(--bg-1, #1a1a1a)",
-                border: "1px solid var(--border)",
-                borderRadius: 8,
-                padding: 10,
-                boxShadow: "0 6px 24px rgba(0,0,0,0.35)",
-              }
-        }
-      >
-        <div
-          className="add-rule-popover__head"
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: 6,
-            marginBottom: 8,
-          }}
-        >
-          <BookPlus size={11} />
-          <strong style={{ fontSize: 11 }}>Sabit kural oluştur</strong>
-          <span style={{ flex: 1 }} />
-          <button
-            className="ghost"
-            onClick={onClose}
-            title="Kapat (Esc)"
-            aria-label="Kapat"
-          >
-            <X size={10} />
-          </button>
-        </div>
-        <p
-          className="muted"
-          style={{ fontSize: 10, marginTop: 0, marginBottom: 6 }}
-        >
-          AI'ın <code>{matchedField}</code> alanında{" "}
-          <code>"{matchedValue}"</code> ile eşleştirdiği tx
-          <b> #{transactionId}</b>. Bu keyword için kalıcı yönlendirme
-          kuralı oluştur.
-        </p>
-
-        <label
-          style={{
-            display: "flex",
-            flexDirection: "column",
-            gap: 2,
-            fontSize: 10,
-            color: "var(--muted, #888)",
-            marginBottom: 6,
-          }}
-        >
-          Firma
-          <select
-            ref={firstFieldRef}
-            value={firmIdx >= 0 ? String(firmIdx) : ""}
-            onChange={(e) => setFirmIdx(Number(e.target.value))}
-            style={{ fontSize: 12 }}
-          >
-            {customers.length === 0 && <option value="">(müşteri yok)</option>}
-            {customers.map((c, i) => (
-              <option key={c.acntEuId} value={String(i)}>
-                {c.name}
-              </option>
-            ))}
-          </select>
-        </label>
-
-        <label
-          style={{
-            display: "flex",
-            flexDirection: "column",
-            gap: 2,
-            fontSize: 10,
-            color: "var(--muted, #888)",
-            marginBottom: 6,
-          }}
-        >
-          Keyword (virgülle ayrılmış birden fazla olabilir)
-          <input
-            type="text"
-            value={keyword}
-            onChange={(e) => setKeyword(e.target.value)}
-            onKeyDown={handleKey}
-            spellCheck={false}
-            style={{ fontSize: 12 }}
-            placeholder="EVET, kredi, onay"
-          />
-        </label>
-
-        <label
-          style={{
-            display: "flex",
-            flexDirection: "column",
-            gap: 2,
-            fontSize: 10,
-            color: "var(--muted, #888)",
-            marginBottom: 6,
-          }}
-        >
-          Eşleşme modu
-          <select
-            value={matchMode}
-            onChange={(e) =>
-              setMatchMode(e.target.value as OverrideMatchMode)
-            }
-            style={{ fontSize: 12 }}
-          >
-            <option value="contains">İçerir (substring)</option>
-            <option value="exact">Tam eşleşme</option>
-          </select>
-        </label>
-
-        <label
-          style={{
-            display: "flex",
-            flexDirection: "column",
-            gap: 2,
-            fontSize: 10,
-            color: "var(--muted, #888)",
-            marginBottom: 8,
-          }}
-        >
-          Not (opsiyonel)
-          <input
-            type="text"
-            value={notes}
-            onChange={(e) => setNotes(e.target.value)}
-            style={{ fontSize: 11 }}
-          />
-        </label>
-
-        <div
-          className="row"
-          style={{ marginTop: 4, justifyContent: "flex-end", gap: 6 }}
-        >
-          <button className="ghost sm" onClick={onClose}>
-            İptal
-          </button>
-          <button
-            className="primary sm"
-            onClick={() => void save()}
-            disabled={saving || !keyword.trim() || firmIdx < 0}
-            title="Kuralı kaydet"
-          >
-            <Save size={10} /> Kaydet
-          </button>
-        </div>
+    <Modal title="Kelime kuralı ekle" detail="Bu kelimeyi içeren bütün mesajlar seçtiğin firmaya önerilir." onClose={onClose}>
+      <div>
+        <label htmlFor="rule-keyword">Kelime</label>
+        <input id="rule-keyword" data-autofocus type="text" value={keyword} onKeyDown={handleKey} spellCheck={false}
+          placeholder="Birden fazlaysa virgülle ayır" onChange={(e) => setKeyword(e.target.value)} />
+        <label htmlFor="rule-firm">Firma</label>
+        <select id="rule-firm" value={firmId} onChange={(e) => setFirmId(e.target.value)}>
+          <option value="">Firma seç</option>
+          {firms.map((firm) => (
+            <option key={firm.id} value={firm.id}>{firm.heads.slice(0, 3).join(", ")} ({firm.company})</option>
+          ))}
+        </select>
+        <label htmlFor="rule-mode">Eşleşme</label>
+        <select id="rule-mode" value={matchMode} onChange={(e) => setMatchMode(e.target.value as OverrideMatchMode)}>
+          <option value="contains">Kelimeyi içeriyorsa</option>
+          <option value="exact">Alan yalnız bu kelimeyse</option>
+        </select>
+        <label htmlFor="rule-notes">Not</label>
+        <input id="rule-notes" type="text" value={notes} onChange={(e) => setNotes(e.target.value)} />
       </div>
-    </div>
+      <div className="actions">
+        <button className="primary" onClick={() => void save()} disabled={saving || !keyword.trim() || !firmId}><Save size={14} /> Kaydet</button>
+        <button className="ghost" onClick={onClose}>Vazgeç</button>
+      </div>
+    </Modal>
   );
 }

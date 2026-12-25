@@ -19,6 +19,9 @@
   --accent: #5b8cff;
   --accent-hover: #6c98ff;
   --accent-soft: rgba(91, 140, 255, 0.12);
+  /* Filled buttons: white text needs the darker blue. */
+  --accent-strong: #3565e0;
+  --accent-strong-hover: #4273ee;
   --success: #2dd4a8;
   --warning: #f5b94e;
   --danger: #ff6b6b;
@@ -55,17 +58,6 @@ body,
    App shell — grid: header / sidebar / main
    ========================================================================== */
 
-.app-shell {
-  display: grid;
-  grid-template-columns: var(--sidebar-width) 1fr;
-  grid-template-rows: auto 1fr;
-  grid-template-areas:
-    "header header"
-    "sidebar main";
-  min-height: 100vh;
-  background: var(--bg-0);
-}
-
 .app-shell--loading {
   display: grid;
   place-items: center;
@@ -74,45 +66,6 @@ body,
 /* ==========================================================================
    Header
    ========================================================================== */
-
-.app-header {
-  grid-area: header;
-  padding: 14px 24px;
-  border-bottom: 1px solid var(--border);
-  background: var(--bg-1);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 24px;
-  flex-wrap: wrap;
-}
-
-.app-header__title {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
-
-.app-header__title h1 {
-  font-size: 16px;
-  margin: 0;
-  font-weight: 600;
-  letter-spacing: -0.01em;
-}
-
-.app-header__title .subtitle {
-  font-size: 11px;
-  color: var(--text-2);
-  margin-top: 2px;
-  letter-spacing: 0.02em;
-}
-
-.app-header__chips {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
 
 .chip {
   display: inline-flex;
@@ -158,193 +111,6 @@ body,
   color: var(--text-2);
   text-transform: uppercase;
   letter-spacing: 0.04em;
-}
-
-.app-header__model {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 11px;
-  color: var(--text-2);
-  padding: 4px 10px;
-  background: var(--bg-2);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-}
-
-.app-header__safety {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 11px;
-  color: var(--success);
-  background: rgba(45, 212, 168, 0.08);
-  border: 1px solid rgba(45, 212, 168, 0.3);
-  padding: 4px 10px;
-  border-radius: 999px;
-  white-space: nowrap;
-}
-
-/* ==========================================================================
-   Sidebar
-   ========================================================================== */
-
-.app-sidebar {
-  grid-area: sidebar;
-  background: var(--bg-1);
-  border-right: 1px solid var(--border);
-  position: sticky;
-  top: 0;
-  align-self: start;
-  height: 100vh;
-  overflow-y: auto;
-}
-
-.app-sidebar__inner {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-  padding: 18px 12px;
-  min-height: 100%;
-}
-
-.nav {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.nav__item {
-  display: grid;
-  grid-template-columns: 28px 1fr 14px;
-  align-items: center;
-  gap: 10px;
-  padding: 10px 12px;
-  border-radius: var(--radius);
-  background: transparent;
-  border: 1px solid transparent;
-  color: var(--text-1);
-  text-align: left;
-  width: 100%;
-  cursor: pointer;
-  transition: background 0.12s, color 0.12s, border-color 0.12s;
-}
-
-.nav__item:hover:not(:disabled) {
-  background: var(--bg-2);
-  color: var(--text-0);
-}
-
-.nav__item--active {
-  background: var(--accent-soft);
-  border-color: rgba(91, 140, 255, 0.35);
-  color: var(--text-0);
-}
-
-.nav__item--active .nav__icon {
-  color: var(--accent);
-}
-
-.nav__item--disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-
-.nav__icon {
-  display: inline-flex;
-  color: var(--text-2);
-}
-
-.nav__text {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-}
-
-.nav__label {
-  font-weight: 500;
-  font-size: 13px;
-}
-
-.nav__hint {
-  font-size: 10.5px;
-  color: var(--text-2);
-  margin-top: 2px;
-}
-
-.nav__chev {
-  color: var(--text-2);
-  display: inline-flex;
-}
-
-.nav__item--active .nav__chev {
-  color: var(--accent);
-}
-
-.app-sidebar__footer {
-  margin-top: auto;
-  padding: 12px;
-  border-top: 1px solid var(--border);
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.app-sidebar__version {
-  font-size: 10px;
-  color: var(--text-2);
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-}
-
-.proxy-status {
-  font-size: 11px;
-  padding: 4px 8px;
-  align-self: flex-start;
-}
-
-/* ==========================================================================
-   Main content area
-   ========================================================================== */
-
-.app-main {
-  grid-area: main;
-  padding: 32px 36px 64px;
-  min-width: 0;
-}
-
-.step-page {
-  max-width: 980px;
-  margin: 0 auto;
-}
-
-/* ==========================================================================
-   Step header + sections (inside step pages)
-   ========================================================================== */
-
-.section {
-  padding: 0;
-}
-
-.section + .section {
-  margin-top: 32px;
-  border-top: none;
-  padding-top: 32px;
-  border-top: 1px solid var(--border);
-}
-
-.section h2 {
-  font-size: 18px;
-  margin: 0 0 6px 0;
-  font-weight: 600;
-  color: var(--text-0);
-  letter-spacing: -0.01em;
-}
-
-.section > p.muted:first-of-type {
-  font-size: 13px;
-  margin: 0 0 20px 0;
-  color: var(--text-1);
 }
 
 /* ==========================================================================
@@ -428,20 +194,6 @@ textarea {
   font-size: 12.5px;
 }
 
-label {
-  display: block;
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--text-2);
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-  margin: 16px 0 6px 0;
-}
-
-label:first-child {
-  margin-top: 0;
-}
-
 .row {
   display: flex;
   gap: 10px;
@@ -512,202 +264,6 @@ label:first-child {
   color: var(--text-0);
   font-variant-numeric: tabular-nums;
   letter-spacing: -0.02em;
-}
-
-.summary .lbl {
-  font-size: 11px;
-  color: var(--text-2);
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-  margin-top: 4px;
-}
-
-/* ==========================================================================
-   Groups (Review)
-   ========================================================================== */
-
-.group-card {
-  background: var(--bg-1);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  padding: 18px;
-  margin-bottom: 14px;
-  transition: border-color 0.15s;
-}
-
-.group-card.high {
-  border-color: rgba(45, 212, 168, 0.4);
-}
-.group-card.medium {
-  border-color: rgba(245, 185, 78, 0.4);
-}
-.group-card.low {
-  border-color: rgba(255, 107, 107, 0.4);
-}
-.group-card.overridden {
-  border-color: rgba(91, 140, 255, 0.4);
-}
-
-.group-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  margin-bottom: 12px;
-  gap: 12px;
-}
-
-.group-head .label {
-  font-size: 14px;
-  font-weight: 600;
-}
-
-.group-head .count {
-  font-size: 11.5px;
-  color: var(--text-2);
-  margin-top: 4px;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.group-body {
-  font-size: 12.5px;
-  color: var(--text-1);
-  margin-bottom: 12px;
-}
-
-.group-body .firm-pick {
-  display: flex;
-  gap: 8px;
-  align-items: center;
-}
-
-.group-body select {
-  flex: 1;
-}
-
-.group-samples {
-  font-size: 11px;
-  color: var(--text-1);
-  background: var(--bg-2);
-  border-radius: var(--radius);
-  padding: 8px 10px;
-  margin: 8px 0 12px 0;
-  max-height: 220px;
-  overflow-y: auto;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-}
-
-.group-actions {
-  display: flex;
-  gap: 8px;
-  flex-wrap: wrap;
-  align-items: center;
-}
-
-.group-actions button {
-  font-size: 12px;
-  padding: 5px 12px;
-}
-
-/* ==========================================================================
-   Sticky filter toolbar (Review)
-   ========================================================================== */
-
-.review-toolbar {
-  position: sticky;
-  top: 0;
-  background: var(--bg-0);
-  z-index: 5;
-  padding: 10px 0 12px 0;
-  margin-bottom: 14px;
-  border-bottom: 1px solid var(--border);
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.review-toolbar .toolbar-row {
-  display: flex;
-  gap: 8px;
-  flex-wrap: wrap;
-  align-items: center;
-}
-
-.review-toolbar .toolbar-search {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  background: var(--bg-1);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  padding: 0 8px;
-  width: 100%;
-  max-width: 320px;
-}
-
-.review-toolbar .toolbar-search input {
-  flex: 1;
-  border: none;
-  background: transparent;
-  outline: none;
-  color: var(--text-0);
-  font-size: 12px;
-  padding: 6px 0;
-  min-width: 0;
-}
-
-.review-toolbar .toolbar-search input:focus {
-  outline: none;
-}
-
-.review-toolbar .toolbar-search button {
-  padding: 2px 6px;
-  min-height: 0;
-}
-
-.review-toolbar button {
-  font-size: 12px;
-  padding: 5px 12px;
-}
-
-/* --- Bulk reassign row ----------------------------------------------- */
-/* Appears only when at least one txId is selected. Sticky inside the
- * toolbar so it stays visible while scrolling long firm-section lists.
- * Visual cue: tinted background to differentiate from neutral filter
- * rows above. The "Yönlendir" button is `primary` (accent color) to
- * signal it's the call-to-action; "Temizle" stays `ghost` to avoid
- * accidental selection wipes. */
-.review-toolbar .toolbar-bulk {
-  background: color-mix(in srgb, var(--accent) 8%, transparent);
-  border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--border));
-  border-radius: var(--radius);
-  padding: 6px 10px;
-}
-
-.review-toolbar .toolbar-bulk__count {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-size: 11px;
-  color: var(--text-2);
-}
-
-.review-toolbar .toolbar-bulk__count strong {
-  color: var(--accent);
-  font-size: 12px;
-}
-
-.review-toolbar .toolbar-bulk__firm {
-  flex: 1;
-  min-width: 160px;
-  max-width: 320px;
-  font-size: 12px;
-  padding: 4px 8px;
-  border-radius: var(--radius);
-  border: 1px solid var(--border);
-  background: var(--bg-1);
-  color: var(--text-0);
 }
 
 /* ==========================================================================
@@ -934,29 +490,6 @@ label:first-child {
 .manual-review__reason { display: block; }
 .manual-review__more, .manual-review__empty { margin: 0.65rem 0.9rem; }
 
-.review-table {
-  display: flex;
-  flex-direction: column;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  overflow: hidden;
-  background: var(--bg-1);
-}
-
-/* --- Firm section head (re-used) ------------------------------------- */
-.review-firm-section__head {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 10px 14px 6px 14px;
-  font-size: 11px;
-  color: var(--text-2);
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  background: var(--bg-2);
-  border-top: 2px solid var(--border);
-}
-
 .pill.sm {
   font-size: 9.5px;
   padding: 1px 6px;
@@ -979,196 +512,6 @@ label:first-child {
 .pill.high { background: rgba(45, 212, 168, 0.12); color: var(--success); border: 1px solid var(--success); }
 .pill.medium { background: rgba(245, 185, 78, 0.12); color: var(--warning); border: 1px solid var(--warning); }
 .pill.low { background: rgba(255, 107, 107, 0.12); color: var(--danger); border: 1px solid var(--danger); }
-
-/* ==========================================================================
-   Firma-düzeyi tablo (Phase B refactor)
-
-   Bir section = tek firma. İçinde tüm txId'ler (farklı keyword row'larından
-   gelen) tek tabloda. Per-tx reassign dropdown'ı her satırda. Footer'da
-   "Seçili (N) Ücretlendir" — global ActionBar kaldırıldı (cross-firm
-   bulaşma riski yüzünden).
-   ========================================================================== */
-
-.review-firm-section {
-  display: flex;
-  flex-direction: column;
-  border-bottom: 1px solid var(--border);
-}
-.review-firm-section:last-child {
-  border-bottom: none;
-}
-.review-firm-section.codec .review-firm-section__head {
-  border-top-color: var(--warning);
-}
-
-.review-tx-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 12px;
-  table-layout: auto;
-}
-
-.review-tx-table thead th {
-  background: var(--bg-2);
-  border-bottom: 1px solid var(--border);
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  font-size: 10.5px;
-  font-weight: 600;
-  color: var(--text-2);
-  padding: 8px 10px;
-  text-align: left;
-  /* Sticky olmadığı için scroll'da header kayar — toolbar zaten sticky,
-     bu tablonun başlıkları için kabul edilebilir (eski implementasyon da
-     aynı tradeoff'u yapıyordu). */
-}
-
-.review-tx-table tbody td {
-  padding: 6px 10px;
-  border-bottom: 1px solid var(--border);
-  vertical-align: middle;
-  color: var(--text-1);
-}
-
-.review-tx-table tbody tr:last-child td {
-  border-bottom: none;
-}
-
-.review-tx-table tbody tr:hover td {
-  background: var(--bg-2);
-}
-
-.review-tx-table tr.selected td {
-  background: var(--accent-soft);
-}
-.review-tx-table tr.selected:hover td {
-  background: rgba(91, 140, 255, 0.18);
-}
-
-/* tx-override — operatörün bu txId için manuel reassign yaptığı satır.
-   AI önerisi geçersiz sayıldı; dikkat çeksin. */
-.review-tx-table tr.tx-overridden td {
-  background: rgba(91, 140, 255, 0.06);
-  box-shadow: inset 3px 0 0 0 var(--accent);
-}
-.review-tx-table tr.tx-overridden:hover td {
-  background: rgba(91, 140, 255, 0.12);
-}
-
-/* Confidence sol-bordürü — AI güven seviyesini görsel ipucu olarak
-   göstermek için. */
-.review-tx-table tr.cp-high td:first-child   { border-left: 3px solid var(--success); }
-.review-tx-table tr.cp-medium td:first-child { border-left: 3px solid var(--warning); }
-.review-tx-table tr.cp-low td:first-child    { border-left: 3px solid var(--danger); }
-
-/* Hücreler */
-.review-tx-table .tx-check {
-  width: 32px;
-  text-align: center;
-}
-.review-tx-table .tx-id {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  color: var(--accent);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-.review-tx-table .tx-kw {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 11px;
-  color: var(--text-1);
-  max-width: 160px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.review-tx-table .tx-msg {
-  font-style: italic;
-  color: var(--text-2);
-  font-size: 11px;
-  max-width: 280px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.review-tx-table .tx-conf {
-  width: 80px;
-}
-.review-tx-table .tx-conf .pill {
-  font-size: 9.5px;
-  padding: 1px 8px;
-}
-.review-tx-table .tx-firm-picker {
-  width: 200px;
-  min-width: 160px;
-}
-.review-tx-table .tx-firm-picker select {
-  width: 100%;
-  font-size: 11.5px;
-  padding: 4px 6px;
-}
-/* tx-override seçili dropdown — accent border + soft background. */
-.review-tx-table .tx-firm-picker select.tx-override {
-  border-color: var(--accent);
-  background: var(--accent-soft);
-  color: var(--accent);
-  font-weight: 600;
-}
-.review-tx-table .tx-actions {
-  width: 70px;
-  text-align: right;
-}
-.review-tx-table .tx-actions button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 3px 6px;
-  font-size: 10.5px;
-}
-
-.tx-row__check {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  background: transparent;
-  border: none;
-  padding: 2px;
-  cursor: pointer;
-  color: var(--text-2);
-}
-.tx-row__check:hover { color: var(--accent); }
-
-/* Footer — section'ın altındaki seçili-txId Ücretlendir butonu.
-   `align-items` center yaparak sol metin + sağ buton yan yana. */
-.review-firm-section__footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 10px 14px;
-  border-top: 1px dashed var(--border);
-  background: var(--bg-2);
-}
-
-.review-firm-section__footer button[disabled] {
-  opacity: 0.4;
-  cursor: not-allowed;
-}
-
-/* ==========================================================================
-   Responsive — küçük ekranda firma section'lar dikey stack olarak kalır,
-   ama tablo genişliği taşarsa yatay scroll alır.
-   ========================================================================== */
-@media (max-width: 720px) {
-  .review-tx-table {
-    display: block;
-    overflow-x: auto;
-    white-space: nowrap;
-  }
-  .review-tx-table .tx-msg,
-  .review-tx-table .tx-kw {
-    max-width: 120px;
-  }
-}
 
 /* ==========================================================================
    Charge progress / error blocks
@@ -1300,15 +643,6 @@ label:first-child {
   color: var(--text-2);
 }
 
-.kbd {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  background: var(--bg-2);
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  padding: 1px 5px;
-  font-size: 11px;
-}
-
 .list {
   max-height: 320px;
   overflow-y: auto;
@@ -1363,12 +697,13 @@ label:first-child {
 }
 
 /* ==========================================================================
-   Toast notifications (top-right, auto-dismiss)
+   Toast notifications (bottom-right, auto-dismiss)
    ========================================================================== */
 
 .toast-stack {
   position: fixed;
-  top: 16px;
+  /* Above the selection bar. At the top it would cover "Ücretlendir". */
+  bottom: 84px;
   right: 16px;
   display: flex;
   flex-direction: column;
@@ -1423,11 +758,6 @@ label:first-child {
   color: var(--accent);
 }
 
-.toast__msg {
-  flex: 1;
-  line-height: 1.4;
-}
-
 .toast__close {
   color: var(--text-2);
 }
@@ -1474,32 +804,6 @@ label:first-child {
   gap: 6px;
 }
 
-.empty__prereq {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 11px;
-  color: var(--text-2);
-  margin-top: 8px;
-  padding: 4px 10px;
-  background: var(--bg-2);
-  border-radius: 999px;
-  border: 1px solid var(--border);
-}
-
-.empty__prereq-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--accent);
-}
-
-.empty__prereq-step {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 10px;
-  color: var(--text-2);
-}
-
 /* ==========================================================================
    Live SSE batch item breakdown (StepAnalyze)
    ========================================================================== */
@@ -1510,18 +814,6 @@ label:first-child {
   border-radius: var(--radius);
   overflow: hidden;
   background: var(--bg-1);
-}
-
-.batch-list__head {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  padding: 8px 12px;
-  background: var(--bg-2);
-  font-size: 11px;
-  color: var(--text-2);
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
 }
 
 .batch-list__rows {
@@ -1591,89 +883,6 @@ label:first-child {
 }
 
 /* ==========================================================================
-   Subset picker (StepAnalyze)
-   ========================================================================== */
-
-.subset-picker {
-  margin-top: 8px;
-  margin-bottom: 8px;
-  padding: 10px 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--bg-1);
-  font-size: 12px;
-}
-
-.subset-picker__head {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--text-2);
-  font-size: 11px;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  margin-bottom: 8px;
-}
-
-.subset-picker__radios {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.subset-picker__radios label {
-  display: flex;
-  align-items: center;
-  justify-content: flex-start;
-  gap: 6px;
-  font-size: 12px;
-  color: var(--text-1);
-  cursor: pointer;
-  line-height: 1.4;
-}
-
-.subset-picker__radios input[type="radio"] {
-  margin: 0;
-  flex: 0 0 auto;
-  cursor: pointer;
-}
-
-.subset-picker__radios input[type="number"] {
-  padding: 3px 6px;
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  background: var(--bg-2);
-  color: var(--text-1);
-  font-size: 12px;
-  font-family: inherit;
-  width: 80px;
-  flex: 0 0 auto;
-  text-align: right;
-}
-
-.subset-picker__radios input[type="number"][name="range"] {
-  width: 70px;
-}
-
-.subset-picker__radios input[type="number"]:disabled {
-  opacity: 0.4;
-  cursor: not-allowed;
-}
-
-.subset-picker__preview {
-  margin-top: 8px;
-  padding-top: 8px;
-  border-top: 1px dashed var(--border);
-  font-size: 11px;
-  color: var(--text-2);
-}
-
-.subset-picker__preview strong {
-  color: var(--accent);
-  font-size: 13px;
-}
-
-/* ==========================================================================
    Preview table — items that will be sent to the AI
    ========================================================================== */
 
@@ -1685,18 +894,6 @@ label:first-child {
   background: var(--bg-1);
   overflow: hidden;
   font-size: 11px;
-}
-
-.preview-table__head {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  padding: 6px 10px;
-  background: var(--bg-2);
-  color: var(--text-2);
-  font-size: 10px;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
 }
 
 .preview-table__scroll {
@@ -1735,66 +932,6 @@ label:first-child {
 .preview-table__cell--kw {
   font-weight: 600;
   color: var(--accent);
-}
-
-.preview-table__more {
-  padding: 6px 10px;
-  text-align: center;
-  font-size: 10px;
-  color: var(--text-2);
-  border-top: 1px solid var(--border);
-  background: var(--bg-2);
-}
-
-/* ==========================================================================
-   Override summary (StepAnalyze)
-   ========================================================================== */
-
-.override-summary {
-  margin-top: 6px;
-  margin-bottom: 10px;
-  padding: 8px 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: rgba(91, 140, 255, 0.06);
-  font-size: 11px;
-  color: var(--text-1);
-}
-
-.override-summary ul {
-  margin: 6px 0 0 0;
-  padding: 0 0 0 16px;
-  list-style: disc;
-}
-
-.override-summary li {
-  margin: 2px 0;
-  line-height: 1.4;
-}
-
-.override-summary code {
-  font-size: 11px;
-  background: var(--bg-2);
-  padding: 1px 4px;
-  border-radius: 3px;
-  color: var(--accent);
-}
-
-.override-summary__kw {
-  color: var(--text-2);
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 10px;
-}
-
-.override-summary__warn {
-  margin-left: 6px;
-  color: var(--danger, #ff6b6b);
-  font-size: 10px;
-}
-
-.override-summary__more {
-  color: var(--text-2);
-  font-style: italic;
 }
 
 /* ==========================================================================
@@ -1928,8 +1065,6 @@ label:first-child {
 .override-preview__row--firm-unknown {
   background: rgba(240, 198, 116, 0.07);
 }
-.override-preview__row--no-firm,
-.override-preview__row--no-keywords,
 .override-preview__row--error {
   background: rgba(255, 107, 107, 0.06);
 }
@@ -1968,96 +1103,10 @@ label:first-child {
   gap: 8px;
 }
 
-.override-row {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 8px 10px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--bg-1);
-}
-
-.override-row__top {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.override-row__firm {
-  flex: 1;
-  padding: 4px 6px;
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  background: var(--bg-2);
-  color: var(--text-1);
-  font-size: 12px;
-}
-
-.override-row__kw,
-.override-row__notes {
-  padding: 4px 6px;
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  background: var(--bg-2);
-  color: var(--text-1);
-  font-size: 11px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-}
-
-.override-row__notes {
-  font-family: inherit;
-  font-size: 11px;
-}
-
-.override-row__meta {
-  display: grid;
-  grid-template-columns: 160px 1fr;
-  gap: 6px;
-  margin-top: 2px;
-}
-
-.override-row__mode {
-  padding: 4px 6px;
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  background: var(--bg-2);
-  color: var(--text-1);
-  font-size: 11px;
-}
-
 .override-row--exact {
   border-left: 3px solid var(--accent, #5b8cff);
   padding-left: 8px;
   margin-left: -8px;
-}
-
-.override-row--exact .override-row__mode {
-  border-color: var(--accent, #5b8cff);
-  color: var(--accent, #5b8cff);
-}
-
-.override-row__warn {
-  margin-top: 2px;
-  color: var(--danger, #ff6b6b);
-  font-size: 10px;
-  line-height: 1.4;
-}
-
-.override-row .pill.warn {
-  font-size: 9px;
-  padding: 2px 6px;
-  border-radius: 999px;
-  background: rgba(255, 165, 0, 0.15);
-  color: #ffa500;
-}
-
-.override-row .pill.success {
-  font-size: 9px;
-  padding: 2px 6px;
-  border-radius: 999px;
-  background: rgba(91, 200, 120, 0.15);
-  color: var(--success, #5bc878);
 }
 
 /* --------------------------------------------------------------------------
@@ -2353,81 +1402,9 @@ label:first-child {
    Audit log toolbar — export buttons
    ========================================================================== */
 
-.toolbar--audit {
-  align-items: center;
-  flex-wrap: wrap;
-}
-
-.toolbar--audit .spacer {
-  flex: 1;
-}
-
-.toolbar--audit .export-group {
-  display: inline-flex;
-  gap: 4px;
-  margin-left: auto;
-}
-
 @media (max-width: 720px) {
-  .app-shell {
-    grid-template-columns: 1fr;
-    grid-template-areas:
-      "header"
-      "sidebar"
-      "main";
-  }
-  .app-sidebar {
-    position: static;
-    height: auto;
-    border-right: none;
-    border-bottom: 1px solid var(--border);
-    overflow-x: auto;
-  }
-  .app-sidebar__inner {
-    padding: 10px 12px;
-    flex-direction: row;
-    align-items: center;
-    gap: 10px;
-    min-height: auto;
-  }
-  .nav {
-    flex-direction: row;
-    overflow-x: auto;
-    flex: 1;
-  }
-  .nav__item {
-    grid-template-columns: 28px auto;
-    padding: 8px 10px;
-    min-width: 140px;
-  }
-  .nav__text {
-    display: flex;
-    flex-direction: row;
-    align-items: center;
-    gap: 6px;
-  }
-  .nav__hint {
-    display: none;
-  }
-  .nav__chev {
-    display: none;
-  }
-  .app-sidebar__footer {
-    margin-top: 0;
-    border-top: none;
-    padding: 0;
-  }
-  .app-sidebar__version {
-    display: none;
-  }
-  .app-main {
-    padding: 20px 16px 48px;
-  }
-  .app-header {
-    padding: 12px 16px;
-  }
   .toast-stack {
-    top: 8px;
+    bottom: 120px;
     right: 8px;
     left: 8px;
     max-width: none;
@@ -2435,74 +1412,6 @@ label:first-child {
   .batch-list__row {
     grid-template-columns: 40px 1fr 60px 60px;
   }
-  .charge-progress__items {
-    max-height: 140px;
-  }
-}
-
-/* ---------- StepFetch quick-add keyword panel ---------- */
-.section-sub {
-  border-top: 1px solid var(--border);
-  margin-top: 14px;
-  padding-top: 12px;
-}
-
-.section-sub h3 {
-  margin: 0 0 4px;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--text-1);
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-}
-
-.unique-keywords {
-  list-style: none;
-  padding: 0;
-  margin: 6px 0 0;
-  font-size: 11px;
-}
-
-.unique-keywords li {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 4px 0;
-  border-bottom: 1px dashed var(--border);
-}
-
-.unique-keywords li:last-child {
-  border-bottom: 0;
-}
-
-.unique-keywords .kw {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  color: var(--accent);
-  flex: 1;
-  word-break: break-all;
-}
-
-.unique-keywords .cnt {
-  color: var(--text-2);
-  font-size: 10px;
-  white-space: nowrap;
-}
-
-.unique-keywords input[type="text"] {
-  flex: 0 0 auto;
-  padding: 3px 6px;
-  font-size: 11px;
-  background: var(--bg-2);
-  color: var(--text-1);
-  border: 1px solid var(--border);
-  border-radius: 4px;
-}
-
-.unique-keywords__row--editing {
-  background: rgba(94, 234, 212, 0.05);
-  border-radius: 4px;
-  padding-left: 6px;
-  padding-right: 6px;
 }
 
 /* ---------- StepReview inline firm override editor ---------- */
@@ -2567,3 +1476,426 @@ label:first-child {
   border-radius: 4px;
 }
 
+/* Text fields fill their row. Radios and checkboxes must not, or their labels
+   are pushed out of the popup. */
+input[type="radio"],
+input[type="checkbox"] {
+  flex: none;
+  width: auto;
+  min-width: 0;
+  margin: 0;
+}
+
+/* ==========================================================================
+   Layout: sidebar + page
+   ========================================================================== */
+
+.app-shell {
+  display: grid;
+  grid-template-columns: var(--sidebar-width) minmax(0, 1fr);
+  min-height: 100vh;
+}
+
+.app-sidebar {
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+  padding: 20px 12px 16px;
+  background: var(--bg-1);
+  border-right: 1px solid var(--border);
+}
+
+.app-brand {
+  margin: 0;
+  padding: 0 10px;
+  font-size: 15px;
+  font-weight: 650;
+  line-height: 1.3;
+}
+
+.app-brand span { color: var(--accent-hover); }
+
+.nav-group + .nav-group { margin-top: 20px; }
+
+.nav-group h2 {
+  margin: 0 0 6px;
+  padding: 0 10px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-2);
+}
+
+.nav__item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px;
+  border-radius: var(--radius);
+  color: var(--text-1);
+  text-decoration: none;
+}
+
+.nav__item svg { flex: none; }
+.nav__item:hover { background: var(--bg-2); color: var(--text-0); }
+.nav__item--active, .nav__item--active:hover { background: var(--accent-soft); color: var(--text-0); font-weight: 600; }
+.nav__item--active svg { color: var(--accent); }
+.nav__item--disabled { opacity: 0.45; cursor: not-allowed; }
+
+.nav__count {
+  margin-left: auto;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-1);
+  font-variant-numeric: tabular-nums;
+}
+
+.app-sidebar__footer {
+  margin-top: auto;
+  padding: 0 10px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.app-sidebar__safety { display: flex; gap: 6px; color: var(--text-1); }
+.app-sidebar__safety svg { flex: none; margin-top: 2px; color: var(--success); }
+
+.app-main { min-width: 0; padding: 28px 32px 64px; }
+.step-page { max-width: 1240px; margin: 0 auto; }
+
+/* ==========================================================================
+   Shared page parts
+   ========================================================================== */
+
+:is(a, button, summary, input, select, [role="option"]):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+a { color: var(--accent-hover); }
+
+.section > h2 { margin: 0 0 4px; font-size: 22px; font-weight: 650; letter-spacing: -0.01em; }
+.section > h2 + .card { margin-top: 16px; }
+.page-intro { max-width: 72ch; margin: 0 0 20px; color: var(--text-1); }
+
+label { display: block; margin: 16px 0 6px; font-size: 13px; font-weight: 500; color: var(--text-1); }
+
+label.check {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-weight: 400;
+  color: var(--text-0);
+  cursor: pointer;
+}
+
+.hint { margin: 4px 0 0; font-size: 13px; color: var(--text-2); }
+.hint + .actions { margin-top: 12px; }
+.hint.danger { color: var(--danger); }
+.narrow { max-width: 220px; }
+
+.card {
+  margin-bottom: 16px;
+  padding: 18px 20px;
+  background: var(--bg-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+}
+
+.card h3 { margin: 0 0 8px; font-size: 15px; font-weight: 600; }
+.card > * + h3 { margin-top: 24px; }
+.card__text { max-width: 72ch; margin: 0 0 14px; color: var(--text-1); }
+.card .check { margin-top: 16px; }
+.card h3 + .check { margin-top: 0; }
+
+.options summary { cursor: pointer; font-weight: 500; color: var(--text-1); }
+.options[open] summary { margin-bottom: 16px; color: var(--text-0); }
+
+.actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.section > .actions { margin: 20px 0; }
+
+a.button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-2);
+  color: var(--text-0);
+  text-decoration: none;
+}
+
+a.button:hover { background: var(--bg-3); }
+a.button.primary { background: var(--accent-strong); border-color: var(--accent-strong); color: #fff; font-weight: 500; }
+button.primary { background: var(--accent-strong); border-color: var(--accent-strong); }
+button.primary:hover:not(:disabled), a.button.primary:hover { background: var(--accent-strong-hover); border-color: var(--accent-strong-hover); }
+button.ghost { background: transparent; border-color: transparent; color: var(--text-1); }
+button.ghost:hover:not(:disabled) { background: var(--bg-3); color: var(--text-0); }
+button.sm { padding: 4px 10px; font-size: 13px; }
+button.icon { padding: 6px; background: transparent; border-color: transparent; color: var(--text-2); }
+button.icon:hover:not(:disabled) { background: var(--bg-3); color: var(--text-0); }
+button.link { padding: 4px; background: none; border: 0; color: var(--accent-hover); text-decoration: underline; }
+button { white-space: nowrap; }
+
+.stats { display: flex; flex-wrap: wrap; gap: 12px 40px; margin: 0 0 16px; }
+.stats dt { font-size: 13px; color: var(--text-2); }
+.stats dd { margin: 0; font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; }
+
+.notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  margin-bottom: 16px;
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-2);
+  overflow-wrap: anywhere;
+}
+
+.search-elsewhere { justify-content: flex-start; }
+.notice--danger { border-color: var(--danger); background: rgba(255, 107, 107, 0.08); }
+
+.segmented {
+  display: inline-flex;
+  max-width: 100%;
+  margin-bottom: 16px;
+  padding: 3px;
+  background: var(--bg-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.segmented button { padding: 5px 14px; background: transparent; border-color: transparent; color: var(--text-1); }
+.segmented button:is([aria-selected="true"], [aria-pressed="true"]) { background: var(--bg-3); color: var(--text-0); font-weight: 600; }
+
+.filter-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; margin-bottom: 16px; }
+.filter-bar > select { width: auto; }
+.filter-bar .segmented { margin: 0; }
+
+.search-field {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 260px;
+  max-width: 420px;
+  padding-left: 12px;
+  background: var(--bg-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  color: var(--text-2);
+}
+
+.search-field:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.search-field input, .search-field input:focus { padding-left: 0; background: transparent; border: 0; box-shadow: none; outline: none; }
+
+
+.table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: var(--radius-lg); }
+
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+.firm-name { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; flex: 1 1 220px; min-width: 0; }
+.firm-name strong { font-size: 15px; }
+.firm-name span { color: var(--text-1); font-size: 13px; overflow-wrap: anywhere; }
+
+.toast__msg { flex: 1; }
+.toast__action { padding: 3px 10px; font-weight: 600; }
+
+/* ==========================================================================
+   Analyze
+   ========================================================================== */
+
+.batch-running__row, .batch-running__warn { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+.batch-running__warn { color: var(--warning); }
+
+.subset-picker__radios { display: grid; gap: 8px; justify-items: start; margin-bottom: 8px; }
+.subset-picker__radios label { display: flex; align-items: center; gap: 8px; min-height: 36px; margin: 0; color: var(--text-0); cursor: pointer; }
+.subset-picker__radios input[type="number"] { padding: 5px 8px; }
+
+/* ==========================================================================
+   Review
+   ========================================================================== */
+
+/* One row of fixed height: the firm headers stick right below it. */
+.review-toolbar {
+  position: sticky;
+  top: 0;
+  z-index: 6;
+  flex-wrap: nowrap;
+  height: 62px;
+  margin: 0;
+  background: var(--bg-0);
+}
+
+.review-toolbar > select { flex: 0 1 auto; min-width: 110px; max-width: 200px; }
+.review-toolbar .check { white-space: nowrap; }
+
+.selection-bar {
+  position: sticky;
+  bottom: 12px;
+  z-index: 6;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  width: fit-content;
+  max-width: 100%;
+  margin: 0 auto;
+  padding: 8px 10px 8px 16px;
+  background: var(--bg-3);
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-lg);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.5);
+}
+
+.review-firm-section {
+  margin-bottom: 16px;
+  scroll-margin-top: 62px;
+  background: var(--bg-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+}
+
+.review-firm-section.codec { border-color: rgba(245, 185, 78, 0.45); }
+/* Pinned while the firm's records scroll, so "Ücretlendir" is always in reach. */
+.review-firm-section__head {
+  position: sticky;
+  top: 62px;
+  z-index: 4;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 10px 14px 10px 12px;
+  background: var(--bg-1);
+  border-bottom: 1px solid var(--border);
+  border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+}
+
+.review-tx-scroll { position: relative; overflow-x: auto; }
+.copy-group { display: flex; align-items: center; gap: 2px; color: var(--text-2); }
+
+/* Fixed columns: they must not shift while rows are drawn and removed. */
+.review-tx-table { width: 100%; min-width: 940px; table-layout: fixed; border-collapse: collapse; font-size: 13px; }
+.review-tx-table th { padding: 6px 10px; text-align: left; font-size: 12px; font-weight: 500; color: var(--text-2); }
+.review-tx-table td { padding: 6px 10px; border-top: 1px solid var(--border); overflow-wrap: anywhere; }
+.review-tx-table tbody tr:hover { background: var(--bg-2); }
+.review-tx-table tbody tr.selected { background: var(--accent-soft); }
+.review-tx-table .tx-check { width: 44px; padding-left: 14px; }
+.review-tx-table .tx-id { width: 96px; color: var(--text-1); font-variant-numeric: tabular-nums; }
+.review-tx-table .tx-kw { width: 11%; }
+.review-tx-table .tx-matched { width: 124px; }
+.review-tx-table .tx-matched strong { display: block; color: var(--accent-hover); }
+.review-tx-table .tx-matched small { display: block; color: var(--text-2); }
+.review-tx-table td.tx-kw { font-weight: 600; color: var(--text-0); }
+.review-tx-table td.tx-msg { color: var(--text-1); }
+.review-tx-table .tx-conf { width: 108px; }
+.review-tx-table .tx-firm-picker { width: 142px; white-space: nowrap; }
+.review-tx-table .tx-firm-picker button:first-child { margin-left: -11px; }
+.review-tx-table .tx-actions { width: 108px; text-align: right; white-space: nowrap; }
+
+.tx-row__check { padding: 5px; background: transparent; border: 0; }
+.tx-row__check svg { width: 17px; height: 17px; }
+.tx-origin { display: inline-block; line-height: 1.3; }
+.tx-origin.high { color: var(--success); }
+.tx-origin.medium { color: var(--warning); }
+.tx-origin.low { color: var(--danger); }
+.tx-origin small { display: block; font-size: 12px; color: var(--text-2); }
+
+/* ==========================================================================
+   Firm memory and firm dialog
+   ========================================================================== */
+
+.key-list { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; padding: 0; list-style: none; }
+
+.key {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 4px 10px;
+  background: var(--bg-3);
+  border: 1px solid transparent;
+  border-radius: 6px;
+  font-size: 13px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.key--rule { background: transparent; border: 1px dashed var(--text-2); }
+.key[aria-expanded="true"] { border-color: var(--accent); background: var(--accent-soft); }
+.key button { margin-right: -6px; padding: 3px; background: transparent; border: 0; color: var(--text-1); }
+
+.firm-keys { padding: 12px 14px; border-top: 1px solid var(--border); background: var(--bg-2); }
+.firm-keys__add { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 10px; }
+.firm-keys__add input { flex: 0 1 280px; }
+.firm-keys__error { margin: 0 0 8px; color: var(--danger); }
+
+.memory-add { display: flex; flex-wrap: wrap; gap: 10px; }
+.memory-add input { flex: 1 1 280px; width: auto; }
+.memory-firm { margin-bottom: 10px; padding: 12px 16px; }
+.memory-firm header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; min-height: 30px; margin-bottom: 8px; }
+.memory-edit { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border); }
+.memory-edit input { flex: 0 1 260px; }
+
+.modal {
+  /* It can be opened from a right-aligned table cell. */
+  text-align: left;
+  white-space: normal;
+  width: min(560px, calc(100vw - 32px));
+  max-height: min(640px, calc(100vh - 48px));
+  padding: 0;
+  background: var(--bg-1);
+  color: var(--text-0);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.5);
+}
+
+.modal::backdrop { background: rgba(0, 0, 0, 0.6); }
+.modal__body { display: flex; flex-direction: column; gap: 12px; max-height: inherit; padding: 18px; }
+.modal__head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.modal__head h3 { margin: 0; font-size: 16px; }
+.modal__head p { margin: 2px 0 0; color: var(--text-1); overflow-wrap: anywhere; }
+.modal .search-field { flex: none; max-width: none; }
+.firm-dialog__list { flex: 1 1 auto; min-height: 0; margin: 0; padding: 0; overflow-y: auto; list-style: none; }
+.firm-dialog__list li { display: flex; flex-direction: column; padding: 7px 10px; border-radius: 6px; cursor: pointer; }
+.firm-dialog__list li[aria-selected="true"] { background: var(--accent-soft); }
+.firm-dialog__company { font-size: 13px; color: var(--text-1); }
+.firm-dialog__note { margin: 0; font-size: 13px; color: var(--text-2); }
+
+/* ==========================================================================
+   Narrow windows
+   ========================================================================== */
+
+@media (max-width: 860px) {
+  .app-shell { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr; }
+  .app-sidebar { position: static; height: auto; gap: 10px; padding: 12px; border-right: 0; border-bottom: 1px solid var(--border); }
+  .app-sidebar nav { display: flex; flex-wrap: wrap; gap: 4px; }
+  .nav-group { display: contents; }
+  .nav-group h2 { display: none; }
+  .nav__item { padding: 7px 10px; }
+  .app-sidebar__footer { flex-flow: row wrap; margin-top: 0; }
+  .app-sidebar__footer > span:not(.pill, .app-sidebar__safety) { display: none; }
+  .app-main { padding: 20px 16px 48px; }
+  .review-toolbar { position: static; flex-wrap: wrap; height: auto; padding: 12px 0; }
+  .review-firm-section { scroll-margin-top: 0; }
+  .review-firm-section__head { top: 0; }
+  .row { flex-wrap: wrap; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, ::before, ::after { transition: none !important; animation-duration: 0.01ms !important; }
+  .spin { animation-duration: 2s !important; }
+}

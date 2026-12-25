@@ -1,14 +1,12 @@
 import { useState } from "react";
-import { useNavigate, useOutletContext } from "react-router-dom";
-import { Download, AlertTriangle, CheckCircle2, Inbox } from "lucide-react";
+import { Link, useNavigate, useOutletContext } from "react-router-dom";
+import { ArrowRight, Download, Loader2, RotateCcw } from "lucide-react";
 import {
   getCustomersToBeCharged,
   getUnmatchedList,
 } from "../../lib/api.js";
 import { EMPTY_SESSION, publishFetch, saveSession, type SessionState } from "../../lib/store.js";
-import type { Customer } from "../../types.js";
 import type { RouteCtx } from "../App.js";
-import { OverrideEditor } from "./OverrideEditor.js";
 import { useToast } from "./Toast.js";
 
 export function StepFetch() {
@@ -19,28 +17,22 @@ export function StepFetch() {
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [customersProgress, setCustomersProgress] = useState<
-    "idle" | "done" | "running"
-  >(session.customers.length > 0 ? "done" : "idle");
 
   const fetchedAt = session.fetchedAt ? new Date(session.fetchedAt) : null;
 
   const fetchAll = async () => {
     if (!settings.sessionId) {
-      setError("Önce Ayarlar sekmesinden sessionId gir.");
-      toast.push("Session bağlı değil", "error");
+      setError("Önce Ayarlar'dan panel oturumunu bağla.");
       return;
     }
     setError(null);
     setBusy(true);
-    setCustomersProgress("running");
 
     try {
       const [customers, items] = await Promise.all([
         getCustomersToBeCharged(settings.sessionId, settings.demoMode),
         getUnmatchedList(settings.sessionId, undefined, settings.demoMode),
       ]);
-      setCustomersProgress("done");
 
       const next: SessionState = {
         ...EMPTY_SESSION,
@@ -60,94 +52,42 @@ export function StepFetch() {
       const msg = err instanceof Error ? err.message : String(err);
       setError(msg);
       toast.push(`Çekme başarısız: ${msg}`, "error");
-      setCustomersProgress("idle");
     } finally {
       setBusy(false);
     }
   };
 
   const reset = async () => {
+    if (!window.confirm("Çekilen kayıtlar, analiz sonuçları ve firma düzeltmeleri bu ekrandan silinsin mi? Firma hafızası ve gönderim geçmişi korunur.")) return;
     await saveSession(EMPTY_SESSION);
     setSession(EMPTY_SESSION);
     setError(null);
-    setCustomersProgress("idle");
-    toast.push("Session verileri sıfırlandı", "info");
+    toast.push("Çekilen liste temizlendi", "info");
   };
 
   return (
     <div className="section">
       <h2>Verileri Çek</h2>
+      <p className="page-intro">Firma listesini ve eşleşmemiş 3525 kayıtlarını admin panelden alır. Panelde hiçbir şey değişmez.</p>
 
-      {error && (
-        <div className="errors" style={{ marginTop: 0, marginBottom: 10 }}>
-          <div className="err">
-            <AlertTriangle size={11} style={{ verticalAlign: "middle" }} /> {error}
-          </div>
-        </div>
-      )}
+      {error && <div className="notice notice--danger" role="alert">{error}</div>}
 
-      {fetchedAt && (
-        <div className="summary">
-          <div style={{ display: "flex", justifyContent: "space-between" }}>
-            <div>
-              <div className="num">{session.items.length.toLocaleString("tr-TR")}</div>
-              <div className="lbl">Eşleşmemiş kayıt</div>
-            </div>
-            <div>
-              <div className="num">{session.customers.length.toLocaleString("tr-TR")}</div>
-              <div className="lbl">Firma</div>
-            </div>
-          </div>
-          <div className="muted" style={{ fontSize: 10, marginTop: 6 }}>
-            <Inbox size={11} style={{ verticalAlign: "middle" }} /> Son çekim:{" "}
-            {fetchedAt.toLocaleString("tr-TR")}
-          </div>
-        </div>
-      )}
-
-      <div className="row">
-        <button className="primary" onClick={fetchAll} disabled={busy}>
-          <Download size={12} />{" "}
-          {fetchedAt ? "Yeniden çek" : "Müşterileri ve listeyi çek"}
-        </button>
-        {customersProgress === "done" && !busy && (
-          <span className="pill success">
-            <CheckCircle2 size={11} /> hazır
-          </span>
-        )}
-        {busy && <span className="pill">çalışıyor…</span>}
-      </div>
-
-      {fetchedAt && (
-        <div className="row" style={{ marginTop: 8 }}>
-          <button onClick={reset} disabled={busy}>
-            Sıfırla
+      <div className="card">
+        {fetchedAt ? (
+          <dl className="stats">
+            <div><dt>Eşleşmemiş kayıt</dt><dd>{session.items.length.toLocaleString("tr-TR")}</dd></div>
+            <div><dt>Firma satırı</dt><dd>{session.customers.length.toLocaleString("tr-TR")}</dd></div>
+            <div><dt>Son çekim</dt><dd>{fetchedAt.toLocaleString("tr-TR", { dateStyle: "short", timeStyle: "short" })}</dd></div>
+          </dl>
+        ) : <p className="card__text">Henüz veri çekilmedi.</p>}
+        <div className="actions">
+          {session.items.length > 0 && <Link className="button primary" to="/analyze">Analize geç <ArrowRight size={14} /></Link>}
+          <button className={fetchedAt ? "" : "primary"} onClick={fetchAll} disabled={busy}>
+            {busy ? <Loader2 size={14} className="spin" /> : <Download size={14} />} {busy ? "Çekiliyor" : fetchedAt ? "Yeniden çek" : "Listeyi çek"}
           </button>
+          {fetchedAt && <button className="ghost" onClick={reset} disabled={busy}><RotateCcw size={14} /> Listeyi temizle</button>}
         </div>
-      )}
-
-      {session.customers.length > 0 && (
-        <div
-          style={{
-            marginTop: 16,
-            paddingTop: 12,
-            borderTop: "1px solid var(--border)",
-          }}
-        >
-          <h3 style={{ marginTop: 0, marginBottom: 4 }}>
-            Özel Yönlendirme Kuralları
-          </h3>
-          <p className="muted" style={{ fontSize: 11, marginTop: 0 }}>
-            Model bu kurallara <em>her zaman</em> uyar. Müşteri listesi
-            çekildiği için firma adları artık doğrudan eşleşir
-            (aşağıdaki datalist'ten seçim yapabilirsin).
-          </p>
-          <OverrideEditor
-            customers={session.customers as Customer[]}
-            items={session.items}
-          />
-        </div>
-      )}
+      </div>
     </div>
   );
 }
